@@ -10,7 +10,7 @@ from typing import Any
 
 from mkbot.domain.errors import UnsupportedSchema
 
-SCHEMA_VERSION = 13
+SCHEMA_VERSION = 17
 
 SCHEMA = """
 CREATE TABLE characters (
@@ -386,6 +386,135 @@ CREATE INDEX memory_reviews_existing ON memory_reviews(existing_id,status);
 """
 
 
+PLAN_FOLLOWUP_SCHEMA = """
+ALTER TABLE activity_plans ADD COLUMN deadline_at TEXT;
+ALTER TABLE activity_plans ADD COLUMN acceptance_criteria TEXT NOT NULL DEFAULT '';
+ALTER TABLE activity_plans ADD COLUMN completion_mode TEXT NOT NULL DEFAULT 'reported';
+ALTER TABLE activity_plans ADD COLUMN beneficiary_id TEXT;
+ALTER TABLE activity_plans ADD COLUMN commitment_note TEXT NOT NULL DEFAULT '';
+ALTER TABLE activity_plans ADD COLUMN announcement_text TEXT NOT NULL DEFAULT '';
+ALTER TABLE activity_plans ADD COLUMN announcement_delivery_id TEXT REFERENCES deliveries(id);
+ALTER TABLE activity_plans ADD COLUMN fulfillment_delivery_id TEXT REFERENCES deliveries(id);
+ALTER TABLE activity_plans ADD COLUMN completion_note TEXT NOT NULL DEFAULT '';
+ALTER TABLE activity_plans ADD COLUMN completion_receipt TEXT NOT NULL DEFAULT '';
+CREATE TABLE plan_dependencies (
+    plan_id TEXT NOT NULL REFERENCES activity_plans(activity_id),
+    prerequisite_id TEXT NOT NULL REFERENCES activity_plans(activity_id),
+    snapshot_version INTEGER,
+    PRIMARY KEY(plan_id,prerequisite_id), CHECK(plan_id!=prerequisite_id)
+);
+CREATE INDEX plan_prerequisites ON plan_dependencies(prerequisite_id);
+CREATE TABLE plan_evidence (
+    plan_id TEXT NOT NULL REFERENCES activity_plans(activity_id),
+    source_id TEXT NOT NULL REFERENCES memory_sources(id),
+    activity_id TEXT NOT NULL REFERENCES activities(id),
+    recorded_at TEXT NOT NULL, PRIMARY KEY(plan_id,source_id)
+);
+"""
+
+
+PLAN_CHANGES_SCHEMA = """
+ALTER TABLE activity_plans ADD COLUMN terms_revision INTEGER NOT NULL DEFAULT 1;
+ALTER TABLE activity_plans ADD COLUMN progress_terms_revision INTEGER NOT NULL DEFAULT 1;
+ALTER TABLE plan_evidence RENAME TO plan_evidence_v14;
+CREATE TABLE plan_evidence (
+    plan_id TEXT NOT NULL REFERENCES activity_plans(activity_id),
+    source_id TEXT NOT NULL REFERENCES memory_sources(id),
+    activity_id TEXT NOT NULL REFERENCES activities(id),
+    recorded_at TEXT NOT NULL, terms_revision INTEGER NOT NULL DEFAULT 1,
+    PRIMARY KEY(plan_id,source_id,terms_revision)
+);
+INSERT INTO plan_evidence SELECT *,1 FROM plan_evidence_v14;
+DROP TABLE plan_evidence_v14;
+CREATE TABLE plan_changes (
+    id TEXT PRIMARY KEY, plan_id TEXT NOT NULL REFERENCES activity_plans(activity_id),
+    kind TEXT NOT NULL, status TEXT NOT NULL, revision INTEGER NOT NULL DEFAULT 1,
+    base_terms_revision INTEGER NOT NULL, previous_terms TEXT NOT NULL,
+    proposed_terms TEXT NOT NULL, reason TEXT NOT NULL, notice_text TEXT NOT NULL,
+    creator_id TEXT REFERENCES activities(id), creation_key TEXT NOT NULL,
+    request_fingerprint TEXT NOT NULL,
+    notice_activity_id TEXT REFERENCES activities(id),
+    notice_delivery_id TEXT REFERENCES deliveries(id),
+    response_event_id TEXT REFERENCES events(id), response_actor TEXT,
+    resolution_kind TEXT, response_note TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL, expires_at TEXT, resolved_at TEXT,
+    UNIQUE(plan_id,creation_key)
+);
+CREATE UNIQUE INDEX plan_changes_pending ON plan_changes(plan_id) WHERE status='pending';
+CREATE INDEX plan_changes_history ON plan_changes(plan_id,created_at);
+"""
+
+
+ROOT_BUDGET_SCHEMA = """
+ALTER TABLE activity_plans ADD COLUMN run_limit_base INTEGER;
+CREATE TABLE root_budgets (
+    root_id TEXT PRIMARY KEY REFERENCES activities(id),
+    revision INTEGER NOT NULL DEFAULT 1,
+    base_limits TEXT NOT NULL, limits TEXT NOT NULL, execution_settings TEXT NOT NULL,
+    source TEXT NOT NULL, created_at TEXT NOT NULL
+);
+CREATE TABLE root_budget_changes (
+    id TEXT PRIMARY KEY, root_id TEXT NOT NULL REFERENCES root_budgets(root_id),
+    basis_activity_id TEXT NOT NULL REFERENCES activities(id),
+    kind TEXT NOT NULL, request_id TEXT NOT NULL, fingerprint TEXT NOT NULL,
+    grant_id TEXT REFERENCES root_budget_changes(id),
+    plan_id TEXT REFERENCES activity_plans(activity_id),
+    delta TEXT NOT NULL, before_limits TEXT NOT NULL, after_limits TEXT NOT NULL,
+    usage_snapshot TEXT NOT NULL,
+    reason TEXT NOT NULL, redacted INTEGER NOT NULL DEFAULT 0,
+    policy_revision INTEGER NOT NULL, created_at TEXT NOT NULL,
+    UNIQUE(root_id,request_id)
+);
+CREATE TABLE root_budget_blocks (
+    activity_id TEXT PRIMARY KEY REFERENCES activities(id),
+    root_id TEXT NOT NULL REFERENCES activities(id),
+    scope TEXT, metric TEXT, limit_value INTEGER, used REAL, requested REAL,
+    reason TEXT NOT NULL, created_at TEXT NOT NULL
+);
+CREATE TABLE model_usage_reviews (
+    call_id TEXT PRIMARY KEY REFERENCES model_calls(id), request_id TEXT NOT NULL,
+    fingerprint TEXT NOT NULL, usage TEXT NOT NULL, reason TEXT NOT NULL,
+    redacted INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL
+);
+CREATE INDEX activities_root ON activities(root_id);
+CREATE INDEX reservations_scope ON reservations(scope,metric);
+"""
+
+
+COMMITMENT_SCHEMA = """
+ALTER TABLE activity_plans ADD COLUMN feedback_revision INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE activity_plans ADD COLUMN announcement_activity_id TEXT REFERENCES activities(id);
+CREATE TABLE commitment_feedback (
+    id TEXT PRIMARY KEY, plan_id TEXT NOT NULL REFERENCES activity_plans(activity_id),
+    terms_revision INTEGER NOT NULL, revision INTEGER NOT NULL, kind TEXT NOT NULL,
+    note TEXT NOT NULL, actor_kind TEXT NOT NULL,
+    source_ref TEXT NOT NULL REFERENCES memory_sources(id),
+    event_id TEXT REFERENCES events(id), delivery_id TEXT REFERENCES deliveries(id),
+    request_id TEXT NOT NULL, fingerprint TEXT NOT NULL, created_at TEXT NOT NULL,
+    redacted INTEGER NOT NULL DEFAULT 0,
+    resolved_by TEXT REFERENCES commitment_feedback(id),
+    UNIQUE(plan_id,revision), UNIQUE(plan_id,request_id)
+);
+CREATE TABLE commitment_followups (
+    plan_id TEXT PRIMARY KEY REFERENCES activity_plans(activity_id),
+    feedback_id TEXT NOT NULL REFERENCES commitment_feedback(id),
+    creator_id TEXT REFERENCES activities(id), creation_key TEXT NOT NULL,
+    fingerprint TEXT NOT NULL, UNIQUE(feedback_id,creation_key)
+);
+CREATE TABLE activity_commitment_refs (
+    activity_id TEXT NOT NULL REFERENCES activities(id),
+    plan_id TEXT NOT NULL REFERENCES activity_plans(activity_id),
+    terms_revision INTEGER NOT NULL, feedback_revision INTEGER NOT NULL,
+    historical INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(activity_id,plan_id)
+);
+INSERT OR IGNORE INTO people(subject_id,created_at,updated_at)
+SELECT p.beneficiary_id,a.created_at,a.updated_at FROM activity_plans p
+JOIN activities a ON a.id=p.activity_id WHERE p.beneficiary_id IS NOT NULL;
+CREATE INDEX commitments_person ON activity_plans(beneficiary_id);
+"""
+
+
 def encode(value: Any) -> str:
     return json.dumps(value, ensure_ascii=False, separators=(",", ":"), sort_keys=True)
 
@@ -472,6 +601,32 @@ class Database:
             self.connection.executescript(
                 "BEGIN IMMEDIATE;\n" + MEMORY_REVIEW_SCHEMA + "\nPRAGMA user_version=13;\nCOMMIT;"
             )
+            version = 13
+        if version == 13:
+            self.connection.executescript(
+                "BEGIN IMMEDIATE;\n" + PLAN_FOLLOWUP_SCHEMA + "\nPRAGMA user_version=14;\nCOMMIT;"
+            )
+            version = 14
+        if version == 14:
+            self.connection.executescript(
+                "BEGIN IMMEDIATE;\n" + PLAN_CHANGES_SCHEMA + "\nPRAGMA user_version=15;\nCOMMIT;"
+            )
+            version = 15
+        if version == 15:
+            self.connection.executescript(
+                "BEGIN IMMEDIATE;\n" + ROOT_BUDGET_SCHEMA + "\nPRAGMA user_version=16;\nCOMMIT;"
+            )
+            version = 16
+        if version == 16:
+            self.connection.executescript(
+                "BEGIN IMMEDIATE;\n" + COMMITMENT_SCHEMA + "\nPRAGMA user_version=17;\nCOMMIT;"
+            )
+
+    @contextmanager
+    def read(self) -> Iterator[sqlite3.Connection]:
+        """在同一连接锁内读取相关记录；可用于已经开启的事务。"""
+        with self._lock:
+            yield self.connection
 
     @contextmanager
     def transaction(self) -> Iterator[sqlite3.Connection]:

@@ -4,6 +4,7 @@ from datetime import datetime, timedelta
 from uuid import uuid4
 
 import pytest
+from conftest import restore_v13_plan_schema
 from test_consolidation import result, reviewed, setup
 from test_memory import activity
 from test_model_gateway import ScriptedProvider, answer, configured
@@ -351,6 +352,7 @@ def test_v12_upgrade_preserves_memories_and_initializes_reviews(tmp_path, clock)
     old = known(first)
     first.close()
     with sqlite3.connect(directory / "mkbot.sqlite3") as db:
+        restore_v13_plan_schema(db)
         db.execute("DROP TABLE memory_reviews")
         db.execute("DROP TABLE memory_comparisons")
         db.execute("DROP INDEX memory_derivations_child")

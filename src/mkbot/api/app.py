@@ -13,6 +13,12 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import Field
 
 from mkbot import __version__
+from mkbot.accounting.renewal_contracts import (
+    BudgetGrant,
+    BudgetReclaim,
+    RenewalPolicy,
+    UsageConfirmation,
+)
 from mkbot.accounting.statistics import overview
 from mkbot.api.chat import create_chat_router
 from mkbot.character.affect import AffectAdjustment, AffectSettings
@@ -34,8 +40,14 @@ from mkbot.memory.review import ReviewReopen, ReviewRequest, ReviewResolution
 from mkbot.models.contracts import GatewaySettings
 from mkbot.runtime.agent import ExecutionSettings
 from mkbot.runtime.clock import Clock
+from mkbot.runtime.commitment_contracts import CommitmentFeedback, ManualCommitmentFollowup
 from mkbot.runtime.kernel import Kernel
-from mkbot.runtime.planning import ManualPlan, PlanEdit
+from mkbot.runtime.plan_change_contracts import (
+    ManualPlanChange,
+    PlanChangeResponse,
+    PlanChangeWithdrawal,
+)
+from mkbot.runtime.planning import ManualPlan, PlanContinue, PlanEdit
 from mkbot.runtime.recovery import WorkResolution
 from mkbot.runtime.scheduling import SchedulerSettings
 
@@ -255,6 +267,40 @@ def create_app(data_dir: Path, token: str, *, clock: Clock | None = None) -> Fas
     async def edit_plan(plan_id: str, request: PlanEdit, k: KernelDependency):
         return k.plans.edit(plan_id, request)
 
+    @app.post("/api/plans/{plan_id}/feedback")
+    async def commitment_feedback(plan_id: str, request: CommitmentFeedback, k: KernelDependency):
+        return k.commitments.respond(plan_id, request)
+
+    @app.post("/api/commitment-followups", status_code=201)
+    async def commitment_followup(request: ManualCommitmentFollowup, k: KernelDependency):
+        return k.commitments.follow_up(request)
+
+    @app.post("/api/plans/{plan_id}/schedule-next")
+    async def schedule_plan(plan_id: str, request: PlanContinue, k: KernelDependency):
+        return k.plans.schedule_next(plan_id, request.expected_version)
+
+    @app.post("/api/plans/{plan_id}/deliveries/{delivery_id}/retry")
+    async def retry_plan_delivery(plan_id: str, delivery_id: str, k: KernelDependency):
+        return k.plans.retry_delivery(plan_id, delivery_id)
+
+    @app.post("/api/plan-changes", status_code=201)
+    async def propose_plan_change(request: ManualPlanChange, k: KernelDependency):
+        return k.plans.changes.propose(request)
+
+    @app.get("/api/plan-changes/{change_id}")
+    async def plan_change(change_id: str, k: KernelDependency):
+        return k.plans.changes.get(change_id)
+
+    @app.post("/api/plan-changes/{change_id}/response")
+    async def respond_plan_change(change_id: str, request: PlanChangeResponse, k: KernelDependency):
+        return k.plans.changes.respond(change_id, request)
+
+    @app.post("/api/plan-changes/{change_id}/withdraw")
+    async def withdraw_plan_change(
+        change_id: str, request: PlanChangeWithdrawal, k: KernelDependency
+    ):
+        return k.plans.changes.withdraw(change_id, request)
+
     @app.post("/api/activities/{activity_id}/run")
     async def run_activity(activity_id: str, k: KernelDependency):
         if k.activities.get(activity_id)["kind"] == k.consolidation.kind:
@@ -462,6 +508,8 @@ def create_app(data_dir: Path, token: str, *, clock: Clock | None = None) -> Fas
             request.content = ExecutionSettings.model_validate(request.content).model_dump(
                 mode="json"
             )
+        if name == "renewal":
+            request.content = RenewalPolicy.model_validate(request.content).model_dump(mode="json")
         if name == "memory":
             request.content = MemorySettings.model_validate(request.content).model_dump(mode="json")
         if name == "scheduler":
@@ -502,8 +550,32 @@ def create_app(data_dir: Path, token: str, *, clock: Clock | None = None) -> Fas
 
     @app.put("/api/usage/limits")
     async def budget_limit(request: BudgetLimit, k: KernelDependency):
+        if request.scope.startswith(("root:", "day:", "autonomous-day:", "maintenance-day:")):
+            raise Conflict("根额度请从续期入口变更；共享每日限额请修改模型配置")
         k.budgets.configure(request.scope, request.metric, request.limit)
         return k.budgets.usage()
+
+    @app.get("/api/root-budgets")
+    async def root_budgets(k: KernelDependency):
+        return k.root_budgets.list()
+
+    @app.get("/api/root-budgets/{root_id}")
+    async def root_budget(root_id: str, k: KernelDependency):
+        return k.root_budgets.inspect(root_id)
+
+    @app.post("/api/root-budgets/{root_id}/grants", status_code=201)
+    async def grant_budget(root_id: str, request: BudgetGrant, k: KernelDependency):
+        return k.root_budgets.change(root_id, request)
+
+    @app.post("/api/root-budgets/{root_id}/grants/{grant_id}/reclaim")
+    async def reclaim_budget(
+        root_id: str, grant_id: str, request: BudgetReclaim, k: KernelDependency
+    ):
+        return k.root_budgets.change(root_id, request, grant_id=grant_id)
+
+    @app.post("/api/model-calls/{call_id}/usage")
+    async def confirm_model_usage(call_id: str, request: UsageConfirmation, k: KernelDependency):
+        return k.root_budgets.confirm_usage(call_id, request)
 
     static = Path(__file__).parent / "static"
     app.mount("/static", StaticFiles(directory=static), name="static")

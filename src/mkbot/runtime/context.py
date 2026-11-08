@@ -26,6 +26,7 @@ class ContextBuilder:
             "activity_kind": activity["kind"],
             "audience": activity["conversation_id"] or "@self",
             "minimum_plan_interval_seconds": k.plans.settings().minimum_plan_interval_seconds,
+            "execution_budget": k.root_budgets.runtime(activity["id"]),
             "assigned_source_refs": ["event:" + key for key in activity["trigger_event_ids"]],
             "body": k.body.summary(),
             "affect": k.affect.context(activity["id"]),
@@ -64,6 +65,9 @@ class ContextBuilder:
             "旧工具回执中的假设不能当作当前确认事实，"
             "证据不足时明确表达不确定，不要靠反复回忆确认旧结论。\n"
             "尚未确认解除的个人边界仍继续遵守，待核对的信息不能扩大权限或披露范围。\n"
+            "执行预算反映当前累计额度；一次模型决定、一个工具及最终收尾各占一步，请给收尾留额度。"
+            "不要通过新建或改名工作逃避限制；额度只能由管理者追加，未知结果必须先核对。"
+            "根额度以外还有共享的每日限额；预算不足时保留已确认的进展并说明需要处理。\n"
             f"角色配置（版本 {persona['revision']}）：\n{encode(persona['content'])}\n"
             f"可用能力：\n{k.plugins.instructions()}"
         )

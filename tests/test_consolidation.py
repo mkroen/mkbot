@@ -5,6 +5,7 @@ from datetime import timedelta
 from uuid import uuid4
 
 import pytest
+from conftest import restore_v13_plan_schema
 from test_model_gateway import PRICES, ScriptedProvider
 from test_scheduler import setting
 
@@ -570,6 +571,7 @@ def test_v8_migration_preserves_existing_records(tmp_path, clock):
     db_path = old.db.path
     old.close()
     connection = sqlite3.connect(db_path)
+    restore_v13_plan_schema(connection)
     connection.execute("DROP TABLE memory_reviews")
     connection.execute("DROP TABLE memory_comparisons")
     connection.execute("DROP INDEX memory_derivations_child")

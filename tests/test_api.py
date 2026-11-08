@@ -370,6 +370,179 @@ def test_plan_crud_rejects_stale_revision_and_audience_changes(client, clock):
     assert client.put(f"/api/plans/{item['id']}", json=edit).status_code == 401
 
 
+def test_plan_followup_management_fields_and_retry_auth(client, clock):
+    prerequisite = client.post("/api/plans", json={"goal": "准备资料", "next_step": "整理"}).json()
+    body = {
+        "goal": "核对资料",
+        "next_step": "校对",
+        "depends_on": [prerequisite["id"]],
+        "priority": 25,
+        "deadline_at": (clock.now() + timedelta(hours=1)).isoformat(),
+        "acceptance_criteria": "有原始资料回执",
+        "completion_mode": "evidence",
+    }
+    response = client.post("/api/plans", json=body)
+    assert response.status_code == 201
+    plan = response.json()
+    assert plan["blockers"] and plan["priority"] == 25
+    assert plan["dependencies"][0]["id"] == prerequisite["id"]
+    changed = client.put(
+        f"/api/plans/{plan['id']}",
+        json={"goal": plan["goal"], "next_step": "等待材料", "expected_version": plan["version"]},
+    )
+    assert changed.status_code == 200 and changed.json()["completion_mode"] == "evidence"
+    assert changed.json()["depends_on"] == [prerequisite["id"]]
+    path = f"/api/plans/{plan['id']}/deliveries/missing/retry"
+    assert client.post(path).status_code == 404
+    client.headers.pop("Authorization")
+    assert client.post(path).status_code == 401
+
+
+def test_plan_change_api_and_internal_acceptance_controls(client, clock):
+    k = client.app.state.kernel
+    conversation = client.post("/api/chat/conversations", json={"title": "承诺回应"}).json()
+    plan = client.post(
+        "/api/plans",
+        json={
+            "goal": "整理三本书",
+            "next_step": "核对",
+            "conversation_id": conversation["id"],
+            "beneficiary_id": "internal-console/operator",
+            "commitment_note": "人工确认原约定",
+            "acceptance_criteria": "三本书及理由",
+            "deadline_at": (clock.now() + timedelta(hours=2)).isoformat(),
+        },
+    ).json()
+    created = client.post(
+        "/api/plan-changes",
+        json={
+            "plan_id": plan["id"],
+            "expected_version": plan["version"],
+            "request_id": "api-change",
+            "kind": "reschedule",
+            "reason": "补充核对",
+            "next_step": "查第四本",
+            "goal": "整理四本书",
+            "deadline_at": (clock.now() + timedelta(hours=4)).isoformat(),
+        },
+    )
+    assert created.status_code == 201
+    change = created.json()
+    k.chat.deliver()
+    snapshot = client.get(f"/api/chat/conversations/{conversation['id']}").json()
+    card = next(m["plan_change"] for m in snapshot["messages"] if m.get("plan_change"))
+    assert card["can_respond"] and card["status"] == "pending"
+    path = f"/api/chat/conversations/{conversation['id']}/plan-changes/{change['id']}/response"
+    response = client.post(path, json={"expected_revision": card["revision"], "decision": "accept"})
+    assert response.status_code == 200 and response.json()["resolution_kind"] == "internal_action"
+    assert client.get(f"/api/plans/{plan['id']}").json()["terms_revision"] == 2
+    after = client.get(f"/api/chat/conversations/{conversation['id']}").json()
+    assert not next(m["plan_change"] for m in after["messages"] if m.get("plan_change"))[
+        "can_respond"
+    ]
+    client.headers.pop("Authorization")
+    assert client.post(path, json={"expected_revision": 1, "decision": "accept"}).status_code == 401
+    assert client.get(f"/api/plan-changes/{change['id']}").status_code == 401
+
+
+def test_root_budget_api_tracks_changes_and_protects_owned_limits(client):
+    from mkbot.domain.models import ActivityRequest
+
+    k = client.app.state.kernel
+    actor = k.activities.create(ActivityRequest(kind="task", goal="预算接口验证"))["id"]
+    endpoint = f"/api/root-budgets/{actor}"
+    before = k.db.connection.total_changes
+    assert not client.get(endpoint).json()["initialized"]
+    assert k.db.connection.total_changes == before
+    k.activities.claim(actor)
+    k.agent._guard(actor)
+    k.agent._pause_clock(actor)
+    k.activities.transition(actor, "paused")
+    body = {
+        "expected_revision": 1,
+        "request_id": "api-grant",
+        "basis_activity_id": actor,
+        "amounts": {"steps": 2},
+        "reason": "核对后追加两步",
+    }
+    created = client.post(endpoint + "/grants", json=body)
+    assert created.status_code == 201 and created.json()["limits"]["steps"] == 18
+    assert client.post(endpoint + "/grants", json=body).json()["revision"] == 2
+    assert client.post(endpoint + "/grants", json=body | {"request_id": "stale"}).status_code == 409
+    assert (
+        client.put(
+            "/api/usage/limits",
+            json={"scope": "root:" + actor, "metric": "model_attempts", "limit": 100},
+        ).status_code
+        == 409
+    )
+    policy = client.get("/api/config/renewal").json()
+    assert (
+        client.put(
+            "/api/config/renewal",
+            json={
+                "expected_revision": policy["revision"],
+                "content": policy["content"] | {"max_extra_steps": -1},
+            },
+        ).status_code
+        == 422
+    )
+    returned = client.post(
+        endpoint + f"/grants/{created.json()['change_id']}/reclaim",
+        json={
+            "expected_revision": 2,
+            "request_id": "return",
+            "amounts": {"steps": 2},
+            "reason": "收回未用额度",
+        },
+    )
+    assert returned.status_code == 200 and returned.json()["limits"]["steps"] == 16
+    client.headers.pop("Authorization")
+    assert client.get(endpoint).status_code == 401
+    assert client.post(endpoint + "/grants", json=body).status_code == 401
+
+
+def test_model_usage_confirmation_api_keeps_result_and_uses_price_snapshot(client):
+    from test_model_gateway import MESSAGES, ScriptedProvider, configured
+
+    from mkbot.models.contracts import ModelReply
+
+    k = client.app.state.kernel
+    actor = configured(k, ScriptedProvider(ModelReply(text="确认过的回复", usage=None)))
+    asyncio.run(k.models.call(actor, "one", "planner", MESSAGES))
+    k.activities.transition(actor, "completed")
+    call = k.models.calls()[0]
+    endpoint = f"/api/model-calls/{call['id']}/usage"
+    body = {
+        "request_id": "api-usage",
+        "usage": {"input_tokens": 10, "output_tokens": 5},
+        "reason": "核对模拟供应商的用量记录",
+    }
+    response = client.post(endpoint, json=body)
+    assert response.status_code == 200 and response.json()["metrics"]["micro_usd"]["settled"] == 20
+    assert k.models.calls()[0]["status"] == "succeeded"
+    assert client.post(endpoint, json=body).status_code == 200
+    client.headers.pop("Authorization")
+    assert client.post(endpoint, json=body).status_code == 401
+
+
+def test_schedule_next_plan_is_versioned_and_does_not_enable_automatic_work(client, clock):
+    created = client.post(
+        "/api/plans", json={"goal": "等待安排的目标", "next_step": "核对资料"}
+    ).json()
+    endpoint = f"/api/plans/{created['id']}/schedule-next"
+    result = client.post(endpoint, json={"expected_version": created["version"]})
+    assert result.status_code == 200 and result.json()["due_at"] > clock.now().isoformat()
+    assert client.post(endpoint, json={"expected_version": created["version"]}).status_code == 409
+    assert not client.app.state.kernel.models.calls()
+    assert not client.app.state.kernel.scheduler.settings().enabled
+    client.headers.pop("Authorization")
+    assert (
+        client.post(endpoint, json={"expected_version": result.json()["version"]}).status_code
+        == 401
+    )
+
+
 def test_relationship_management_versions_scopes_and_auth(client):
     endpoint = "/api/people/qq%2Falice"
     payload = {

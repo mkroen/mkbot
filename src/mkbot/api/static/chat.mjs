@@ -3,6 +3,7 @@ import {
   renderMarkdown,
   sizeLabel,
 } from "./chat-format.mjs";
+import { feedbackCard } from "./commitments.mjs";
 
 const $ = (id) => document.getElementById(id);
 const labels = {
@@ -160,6 +161,21 @@ export function createChat({ api, getToken, isActive, navigate, notice }) {
     return blobs.get(key);
   }
 
+  function changeActions(change) {
+    if (!change) return "";
+    const states = {
+      pending: "等待明确回应",
+      cancelling: "正在停止",
+      cancelled: "目标已停止",
+      accepted: "新约定已接受",
+      rejected: "已拒绝改约",
+      withdrawn: "提议已撤回",
+      expired: "回应期限已过",
+      invalidated: "提议依据已失效",
+    };
+    return `<div class="chat-plan-change"><p class="muted">${esc(states[change.status] || change.status)}${change.resolution_kind === "operator" ? " · 管理员登记" : ""}</p>${change.can_respond ? `<div class="button-row"><button data-chat-plan-change="${esc(change.id)}" data-change-revision="${change.revision}" data-change-decision="accept">接受改约并继续</button><button data-chat-plan-change="${esc(change.id)}" data-change-revision="${change.revision}" data-change-decision="reject">拒绝改约</button></div><p class="muted">接受后更新约定并继续；拒绝则保留原约定，等待重新安排。</p>` : ""}</div>`;
+  }
+
   function render(data) {
     snapshot = data;
     $("chat-rename").disabled = false;
@@ -186,7 +202,7 @@ export function createChat({ api, getToken, isActive, navigate, notice }) {
       rows.push({
         id: message.id,
         signature: JSON.stringify([message, activity, data.character_name]),
-        html: `<div class="chat-message ${message.role === "user" ? "chat-user" : "chat-assistant"}"><div class="chat-message-meta"><strong>${message.role === "user" ? "你" : esc(data.character_name || "mkbot")}</strong><time>${new Date(message.at).toLocaleTimeString("zh-CN", { hour: "2-digit", minute: "2-digit" })}</time></div><div class="chat-message-body"><div class="chat-markdown">${renderMarkdown(message.text)}</div><div class="chat-attachments">${attachments(message.attachments)}</div>${message.role === "assistant" ? trace(activity) : ""}</div></div>`,
+        html: `<div class="chat-message ${message.role === "user" ? "chat-user" : "chat-assistant"}"><div class="chat-message-meta"><strong>${message.role === "user" ? "你" : esc(data.character_name || "mkbot")}</strong><time>${new Date(message.at).toLocaleTimeString("zh-CN", { hour: "2-digit", minute: "2-digit" })}</time></div><div class="chat-message-body"><div class="chat-markdown">${renderMarkdown(message.text)}</div><div class="chat-attachments">${attachments(message.attachments)}</div>${changeActions(message.plan_change)}${feedbackCard(message.commitment, selected)}${message.role === "assistant" ? trace(activity) : ""}</div></div>`,
       });
       if (message.role === "user") {
         for (const run of [...data.activities].reverse()) {
@@ -546,7 +562,23 @@ export function createChat({ api, getToken, isActive, navigate, notice }) {
       }
       const button = event.target.closest("button");
       if (!button) return;
-      if (button.hasAttribute("data-copy-code")) {
+      if (button.dataset.chatPlanChange) {
+        const conversation = selected;
+        button.disabled = true;
+        try {
+          await api(
+            `${endpoint(conversation)}/plan-changes/${button.dataset.chatPlanChange}/response`,
+            "POST",
+            {
+              expected_revision: Number(button.dataset.changeRevision),
+              decision: button.dataset.changeDecision,
+            },
+          );
+          if (selected === conversation) await refresh();
+        } finally {
+          button.disabled = false;
+        }
+      } else if (button.hasAttribute("data-copy-code")) {
         await navigator.clipboard.writeText(
           button.closest(".chat-code").querySelector("code").textContent,
         );

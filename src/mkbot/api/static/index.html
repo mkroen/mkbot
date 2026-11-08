@@ -729,6 +729,87 @@
                     </select>
                   </div>
                 </div>
+                <p id="plan-promise-fixed" class="muted" hidden>
+                  已登记承诺的目标、对象、标准和截止时间保持原约定。可调整下一步、暂停或取消；取消不会自动告知对方。
+                </p>
+                <div class="form-grid">
+                  <div>
+                    <label for="plan-deadline">完成截止时间</label
+                    ><input id="plan-deadline" type="datetime-local" /><small
+                      class="muted"
+                      >与下次执行时间分开。逾期会标记，不会自动改约或打断睡眠。</small
+                    >
+                  </div>
+                  <div>
+                    <label for="plan-priority">执行优先级</label
+                    ><input
+                      id="plan-priority"
+                      type="number"
+                      min="-100"
+                      max="100"
+                      value="0"
+                    /><small class="muted"
+                      >同类待执行目标中，数字较大者优先。</small
+                    >
+                  </div>
+                  <div>
+                    <label for="plan-mode">怎样确认完成</label
+                    ><select id="plan-mode">
+                      <option value="reported">报告完成</option>
+                      <option value="evidence">核对工具依据</option>
+                      <option value="delivered">核对送达回执</option>
+                      <option value="delivered_evidence">
+                        工具依据及送达回执
+                      </option>
+                    </select>
+                  </div>
+                </div>
+                <label for="plan-criteria">完成或交付标准</label
+                ><textarea
+                  id="plan-criteria"
+                  rows="2"
+                  maxlength="2000"
+                  placeholder="例如：交付完整四格草稿，并说明每格内容"
+                ></textarea>
+                <label for="plan-dependencies">需要先完成的目标</label
+                ><select id="plan-dependencies" multiple size="4"></select
+                ><small id="plan-dependencies-hint" class="muted"></small>
+                <details>
+                  <summary>登记已有承诺</summary>
+                  <p class="muted">
+                    仅用于登记实际已作出的约定。登记本身不会发送消息；承诺需要原会话、截止时间、交付标准及送达核对方式。
+                  </p>
+                  <label for="plan-beneficiary">承诺对象</label
+                  ><input
+                    id="plan-beneficiary"
+                    maxlength="200"
+                    placeholder="平台/用户编号，例如 internal/alice"
+                  /><label for="plan-commitment-note">实际约定的人工确认</label
+                  ><textarea
+                    id="plan-commitment-note"
+                    maxlength="2000"
+                    rows="2"
+                  ></textarea>
+                </details>
+                <details id="plan-manual-completion" hidden>
+                  <summary>人工确认已完成</summary>
+                  <p class="muted">
+                    修改为“已完成”时，填写核实依据。交付类目标还需外部回执或对方确认记录；未核对的在途发送必须先处理。
+                  </p>
+                  <label for="plan-completion-note">核实依据</label
+                  ><textarea
+                    id="plan-completion-note"
+                    maxlength="2000"
+                    rows="2"
+                  ></textarea
+                  ><label for="plan-completion-receipt"
+                    >外部交付或对方确认记录</label
+                  ><textarea
+                    id="plan-completion-receipt"
+                    maxlength="2000"
+                    rows="2"
+                  ></textarea>
+                </details>
                 <div id="plan-progress-field" hidden>
                   <label for="plan-progress">目前进度</label
                   ><textarea
@@ -739,6 +820,106 @@
                 </div>
                 <div class="button-row">
                   <button class="primary" type="submit">保存目标</button>
+                </div>
+              </form>
+            </article>
+            <article id="plan-change-editor" class="panel" hidden>
+              <div class="panel-heading">
+                <h3 id="plan-change-title">承诺变更</h3>
+                <button id="plan-change-close" type="button">收起变更</button>
+              </div>
+              <p id="plan-change-summary" class="muted plan-text"></p>
+              <form id="plan-change-form">
+                <label for="plan-change-reason">变更或停止的原因</label
+                ><textarea
+                  id="plan-change-reason"
+                  required
+                  maxlength="2000"
+                  rows="2"
+                ></textarea>
+                <div id="plan-change-terms">
+                  <p class="muted">
+                    提议会告知原会话。对方接受前保留原约定并暂停自动推进；拒绝、撤回或超时后等待重新安排。原执行次数和费用继续累计。
+                  </p>
+                  <label for="plan-change-goal">提议的新目标</label
+                  ><textarea
+                    id="plan-change-goal"
+                    maxlength="2000"
+                    rows="2"
+                  ></textarea>
+                  <label for="plan-change-criteria">提议的新交付标准</label
+                  ><textarea
+                    id="plan-change-criteria"
+                    maxlength="2000"
+                    rows="2"
+                  ></textarea>
+                  <div class="form-grid">
+                    <div>
+                      <label for="plan-change-deadline">新的截止时间</label
+                      ><input id="plan-change-deadline" type="datetime-local" />
+                    </div>
+                    <div>
+                      <label for="plan-change-expires">回应期限</label
+                      ><input
+                        id="plan-change-expires"
+                        type="datetime-local"
+                      /><small class="muted"
+                        >留空为 24 小时或新截止时间，以较早者为准。</small
+                      >
+                    </div>
+                    <div>
+                      <label for="plan-change-due">接受后的执行时间</label
+                      ><input
+                        id="plan-change-due"
+                        type="datetime-local"
+                      /><small class="muted"
+                        >留空时接受后按最短计划间隔继续。</small
+                      >
+                    </div>
+                  </div>
+                  <label for="plan-change-next">接受后做什么</label
+                  ><textarea
+                    id="plan-change-next"
+                    maxlength="2000"
+                    rows="2"
+                  ></textarea>
+                </div>
+                <p class="muted">
+                  睡眠或运维暂停时先保存记录，清醒后再告知。停止目标不表示对方已经同意取消。
+                </p>
+                <div class="button-row">
+                  <button id="plan-change-save" class="primary" type="submit">
+                    发送改约提议
+                  </button>
+                </div>
+              </form>
+              <form id="plan-change-response-form" hidden>
+                <p class="muted">
+                  此处登记已核实的对方回应。内部会话可直接在提议消息下接受或拒绝；消息送达本身不代表接受。撤回只关闭提议，原约定仍保留。
+                </p>
+                <div id="plan-change-response-choice">
+                  <label for="plan-change-response-decision">对方的回应</label
+                  ><select id="plan-change-response-decision">
+                    <option value="accept">明确接受新约定并继续</option>
+                    <option value="reject">拒绝，保留原约定</option>
+                  </select>
+                </div>
+                <label for="plan-change-response-note"
+                  >实际回应依据或撤回原因</label
+                ><textarea
+                  id="plan-change-response-note"
+                  required
+                  maxlength="2000"
+                  rows="3"
+                ></textarea>
+                <div class="button-row">
+                  <button
+                    id="plan-change-response-save"
+                    class="primary"
+                    type="submit"
+                  >
+                    保存已核实的回应
+                  </button>
                 </div>
               </form>
             </article>
@@ -1866,6 +2047,11 @@
                     <span class="panel-kicker">最近 50 条</span>
                   </div>
                   <div id="person-changes"></div>
+                  <div class="section-heading"><h3>共同约定与交付反馈</h3></div>
+                  <p class="muted small-copy">
+                    履约记录与对方的关系分数分别保存。总览可查看各会话，角色只读取原会话的约定。
+                  </p>
+                  <div id="person-commitments"></div>
                 </div>
               </article>
             </div>
@@ -1969,10 +2155,24 @@
                       required
                     />
                   </div>
+                  <div>
+                    <label for="relationship-commitment-bonus"
+                      >待履约或修改反馈的留言优先加分（0～10）</label
+                    >
+                    <input
+                      id="relationship-commitment-bonus"
+                      type="number"
+                      min="0"
+                      max="10"
+                      step="any"
+                      required
+                    />
+                  </div>
                 </div>
                 <p class="muted small-copy">
                   正向、负向变化共同计入每日幅度。留言等待越久，优先级也会提高；设为
-                  0 可关闭关系带来的排序加分。
+                  0
+                  可关闭对应加分。约定加分仅用于原会话，不随约定数量叠加，也不强制回复。
                 </p>
                 <div class="button-row">
                   <button class="primary" type="submit">保存变化规则</button>
@@ -2625,12 +2825,230 @@
           </section>
           <section id="usage" class="view" hidden>
             <article class="panel">
-              <h3>资源额度</h3>
+              <div class="panel-heading">
+                <h3>同一工作的累计额度</h3>
+                <button id="budget-refresh">刷新额度</button>
+              </div>
               <p class="muted">
-                已结算用量与仍被占用的预留额度分别显示。micro_usd 每 1,000,000
-                单位为 1 美元；model_attempts 记录尝试次数。
+                根活动与后续轮次共享步骤、时长和模型额度，目标轮数单独追加。初始活动即使已结束，后续工作仍使用原账本。
+                追加不会清零用量或自动恢复已暂停的轮次；未知执行结果需要先核对，已启用的调度仍按原计划运行。
               </p>
-              <div id="usage-list"></div>
+              <label for="budget-root-select"
+                >选择已建立额度的工作（最近 100 项）</label
+              ><select id="budget-root-select"></select>
+              <p id="budget-root-empty" class="muted">
+                尚未建立执行额度。工作开始后可在这里查看，也可从目标或运行活动进入。
+              </p>
+            </article>
+            <article id="budget-root-panel" class="panel" hidden>
+              <h3 id="budget-root-title"></h3>
+              <p id="budget-root-meta" class="muted small-copy"></p>
+              <div id="budget-root-detail"></div>
+            </article>
+            <article id="budget-change-editor" class="panel" hidden>
+              <div class="panel-heading">
+                <h3 id="budget-change-title">追加累计额度</h3>
+                <button id="budget-change-close" type="button">
+                  收起额度编辑
+                </button>
+              </div>
+              <p id="budget-change-summary" class="muted plan-text"></p>
+              <form id="budget-change-form">
+                <div id="budget-basis-fields" class="form-grid">
+                  <div>
+                    <label for="budget-basis">依据哪项未完成工作追加</label
+                    ><select id="budget-basis" required></select>
+                  </div>
+                  <div>
+                    <label for="budget-plan">如需追加轮数，指定目标</label
+                    ><select id="budget-plan"></select>
+                  </div>
+                </div>
+                <p class="muted">
+                  填写本次增加或收回的量，留零表示不变。费用和步骤由同一根活动共用；只能收回当前未使用且未被预留的额度。
+                </p>
+                <div class="form-grid">
+                  <div>
+                    <label for="budget-add-steps">步骤数量</label
+                    ><input
+                      id="budget-add-steps"
+                      type="number"
+                      min="0"
+                      max="1000"
+                      step="1"
+                      value="0"
+                      required
+                    />
+                  </div>
+                  <div>
+                    <label for="budget-add-seconds">有效执行秒数</label
+                    ><input
+                      id="budget-add-seconds"
+                      type="number"
+                      min="0"
+                      max="36000"
+                      step="1"
+                      value="0"
+                      required
+                    />
+                  </div>
+                  <div>
+                    <label for="budget-add-context_refreshes"
+                      >近况刷新次数</label
+                    ><input
+                      id="budget-add-context_refreshes"
+                      type="number"
+                      min="0"
+                      max="40"
+                      step="1"
+                      value="0"
+                      required
+                    />
+                  </div>
+                  <div>
+                    <label for="budget-add-model_attempts">模型尝试次数</label
+                    ><input
+                      id="budget-add-model_attempts"
+                      type="number"
+                      min="0"
+                      max="200"
+                      step="1"
+                      value="0"
+                      required
+                    />
+                  </div>
+                  <div>
+                    <label for="budget-add-micro_usd"
+                      >模型费用额度（美元）</label
+                    ><input
+                      id="budget-add-micro_usd"
+                      type="number"
+                      min="0"
+                      max="10"
+                      step="0.000001"
+                      value="0"
+                      required
+                    />
+                  </div>
+                  <div>
+                    <label for="budget-add-plan_runs">目标执行轮数</label
+                    ><input
+                      id="budget-add-plan_runs"
+                      type="number"
+                      min="0"
+                      max="100"
+                      step="1"
+                      value="0"
+                      required
+                    />
+                  </div>
+                </div>
+                <p id="budget-change-preview" class="notice plan-text"></p>
+                <label for="budget-change-reason">追加或收回的实际依据</label
+                ><textarea
+                  id="budget-change-reason"
+                  required
+                  maxlength="2000"
+                  rows="3"
+                  placeholder="例如：工具结果已经确认，只追加完成收尾所需的额度。"
+                ></textarea>
+                <div class="button-row">
+                  <button id="budget-change-save" class="primary" type="submit">
+                    保存追加额度
+                  </button>
+                </div>
+              </form>
+            </article>
+            <article id="budget-usage-editor" class="panel" hidden>
+              <div class="panel-heading">
+                <h3>核对实际模型用量</h3>
+                <button id="budget-usage-close" type="button">
+                  收起用量核对
+                </button>
+              </div>
+              <p id="budget-usage-call" class="muted small-copy"></p>
+              <p class="muted">
+                只用于执行结果已经明确、但用量尚未确认的调用。按当次保存的价格结算全部原预留，不修改回复或重新发起请求。缺少记录时继续保留预留，不能把未知填写为零。
+              </p>
+              <form id="budget-usage-form">
+                <div class="form-grid">
+                  <div>
+                    <label for="budget-usage-input"
+                      >实际输入 Token（含缓存）</label
+                    ><input
+                      id="budget-usage-input"
+                      type="number"
+                      min="0"
+                      max="1000000000"
+                      step="1"
+                      required
+                    />
+                  </div>
+                  <div>
+                    <label for="budget-usage-output">实际输出 Token</label
+                    ><input
+                      id="budget-usage-output"
+                      type="number"
+                      min="0"
+                      max="1000000000"
+                      step="1"
+                      required
+                    />
+                  </div>
+                  <div>
+                    <label for="budget-usage-cached">其中缓存输入 Token</label
+                    ><input
+                      id="budget-usage-cached"
+                      type="number"
+                      min="0"
+                      max="1000000000"
+                      step="1"
+                      value="0"
+                      required
+                    />
+                  </div>
+                </div>
+                <label for="budget-usage-reason">实际用量的核对依据</label
+                ><textarea
+                  id="budget-usage-reason"
+                  required
+                  maxlength="2000"
+                  rows="3"
+                ></textarea
+                ><button id="budget-usage-save" class="primary" type="submit">
+                  保存用量核对
+                </button>
+              </form>
+            </article>
+            <article class="panel">
+              <details>
+                <summary>续期规则与累计追加上限</summary>
+                <p id="budget-policy-version" class="muted"></p>
+                <p class="muted">
+                  修改只约束之后的追加，不追溯覆盖既有额度。steps
+                  为步骤，seconds 为有效执行秒；micro_usd 每 1,000,000 单位为 1
+                  美元。追加次数上限不会因收回而重置。
+                </p>
+                <form id="budget-policy-form">
+                  <label for="budget-policy-json">续期规则 JSON</label
+                  ><textarea
+                    id="budget-policy-json"
+                    rows="11"
+                    required
+                    spellcheck="false"
+                  ></textarea
+                  ><button id="budget-policy-save" type="submit">
+                    保存续期规则
+                  </button>
+                </form>
+              </details>
+              <details>
+                <summary>原始计量账本</summary>
+                <p class="muted">
+                  已结算与仍占用的预留分别展示。共享日限额由模型配置管理，根额度通过上方的追加或收回入口变更。同一调用会计入多个约束范围，各行不能相加当作总费用。
+                </p>
+                <div id="usage-list"></div>
+              </details>
             </article>
           </section>
           <section id="audit" class="view" hidden>

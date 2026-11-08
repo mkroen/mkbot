@@ -623,8 +623,11 @@ main {
 }
 .grid-two {
   display: grid;
-  grid-template-columns: 1fr 1fr;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: 18px;
+}
+.grid-two > * {
+  min-width: 0;
 }
 .chart {
   position: relative;
@@ -836,6 +839,40 @@ th {
 }
 #usage-list {
   overflow-x: auto;
+}
+.budget-metrics {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(200px, 1fr));
+  gap: 12px;
+  margin: 18px 0;
+}
+.budget-metric {
+  min-width: 0;
+  padding: 16px;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+}
+.budget-amount {
+  font-size: 20px;
+  font-variant-numeric: tabular-nums;
+}
+.budget-metric p {
+  margin: 8px 0;
+}
+.budget-metric .error {
+  color: #a33d32;
+}
+#budget-root-detail .row-card {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+#budget-root-detail h4 {
+  margin-top: 24px;
+}
+@media (max-width: 480px) {
+  .budget-metrics {
+    grid-template-columns: 1fr;
+  }
 }
 footer {
   display: flex;
@@ -1061,6 +1098,20 @@ dialog {
   background: var(--card);
   max-width: 540px;
   width: calc(100% - 32px);
+}
+#commitment-dialog {
+  width: min(640px, calc(100vw - 32px));
+  max-height: calc(100dvh - 32px);
+  overflow-y: auto;
+}
+#commitment-dialog label {
+  display: grid;
+  gap: 8px;
+  margin-bottom: 16px;
+}
+.commitment-feedback {
+  margin: 14px 0;
+  overflow-wrap: anywhere;
 }
 dialog::backdrop {
   background: #14241e80;

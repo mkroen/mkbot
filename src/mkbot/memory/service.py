@@ -566,6 +566,20 @@ class MemoryService:
                 )
         self._invalidate_activities(tx, affected, reason)
 
+    def _redact_commitment_feedback(self, tx, *, source_id=None, plan_id=None):
+        for row in tx.execute(
+            "SELECT id,plan_id FROM commitment_feedback WHERE redacted=0 AND "
+            "(source_ref=? OR plan_id=?)",
+            (source_id, plan_id),
+        ).fetchall():
+            tx.execute("UPDATE commitment_feedback SET note='',redacted=1 WHERE id=?", (row["id"],))
+            tx.execute(
+                "UPDATE activity_plans SET feedback_revision=feedback_revision+1 "
+                "WHERE activity_id=? "
+                "OR activity_id IN (SELECT plan_id FROM commitment_feedback WHERE resolved_by=?)",
+                (row["plan_id"], row["id"]),
+            )
+
     def _invalidate_activities(self, tx, affected: set[str], reason: str) -> None:
         now = timestamp(self.clock.now())
         pending = list(affected)
@@ -581,6 +595,7 @@ class MemoryService:
                     affected.add(row[0])
                     pending.append(row[0])
         for activity_id in affected:
+            self._redact_commitment_feedback(tx, plan_id=activity_id)
             tx.execute(
                 "INSERT OR REPLACE INTO context_invalidations VALUES(?,?,?)",
                 (activity_id, reason, now),
@@ -591,8 +606,30 @@ class MemoryService:
             )
             tx.execute(
                 "UPDATE activity_plans SET next_step='依据已失效，请重新评估',"
-                "progress='',last_result='' "
+                "progress='',last_result='',acceptance_criteria='',beneficiary_id=NULL,"
+                "commitment_note='',announcement_text='',completion_note='',completion_receipt='' "
                 "WHERE activity_id=?",
+                (activity_id,),
+            )
+            tx.execute(
+                "UPDATE plan_changes SET previous_terms='{}',proposed_terms='{}',reason='',"
+                "notice_text='',response_note='',status='invalidated',revision=revision+1 "
+                "WHERE plan_id=? OR creator_id=? OR notice_activity_id=?",
+                (activity_id, activity_id, activity_id),
+            )
+            tx.execute(
+                "UPDATE root_budget_changes SET reason='',redacted=1 WHERE root_id IN "
+                "(SELECT root_id FROM activities WHERE id=?)",
+                (activity_id,),
+            )
+            tx.execute(
+                "UPDATE model_usage_reviews SET reason='',redacted=1 WHERE call_id IN "
+                "(SELECT m.id FROM model_calls m JOIN activities a ON a.id=m.activity_id "
+                "WHERE a.root_id=(SELECT root_id FROM activities WHERE id=?))",
+                (activity_id,),
+            )
+            tx.execute(
+                "UPDATE root_budget_blocks SET reason='原活动依据已失效' WHERE activity_id=?",
                 (activity_id,),
             )
             tx.execute(
@@ -691,6 +728,7 @@ class MemoryService:
             for source in item["source_refs"]:
                 tx.execute("INSERT OR IGNORE INTO memory_suppression VALUES(?,?)", (source, now))
                 tx.execute("UPDATE memory_sources SET content=NULL WHERE id=?", (source,))
+                self._redact_commitment_feedback(tx, source_id=source)
                 affected.update(
                     r[0]
                     for r in tx.execute(
@@ -1059,6 +1097,15 @@ class MemoryService:
                 ):
                     raise StaleActivityContext(activity_id)
         if activity_versions:
+            if tx.execute(
+                "SELECT 1 FROM activity_commitment_refs r JOIN activity_plans p "
+                "ON p.activity_id=r.plan_id "
+                "WHERE r.activity_id=? AND r.historical=0 AND "
+                "(r.terms_revision!=p.terms_revision OR "
+                "r.feedback_revision!=p.feedback_revision) LIMIT 1",
+                (activity_id,),
+            ).fetchone():
+                raise StaleActivityContext(activity_id)
             stale = tx.execute(
                 "WITH RECURSIVE lineage(id) AS (SELECT ? UNION SELECT p.parent_id "
                 "FROM activities p "
@@ -1110,7 +1157,7 @@ class MemoryService:
             isinstance(checkpoint, dict) and checkpoint.get("scope_provenance")
         ):
             # 旧检查点没有完整的意图来源标记，历史材料按原会话保守继承。
-            self.select_activity_scope_in(tx, source_id, target_id)
+            self._inherit_activity_scope_in(tx, source_id, target_id)
         audience = self._audience(tx, target_id)
         references = self.references(source_id)
         sources = self.source_references(source_id)
@@ -1145,6 +1192,13 @@ class MemoryService:
                 (target_id, ref["source_activity_id"], ref["source_version"]),
             )
 
+        tx.execute(
+            "INSERT OR IGNORE INTO activity_commitment_refs "
+            "SELECT ?,plan_id,terms_revision,feedback_revision,1 FROM activity_commitment_refs "
+            "WHERE activity_id=? AND plan_id!=?",
+            (target_id, source_id, target_id),
+        )
+
     def select_activity_in(self, tx, source_id: str, target_id: str, version: int) -> None:
         """工作近况是带版本的状态资料；复制依赖但不把意图登记为独立事实来源。"""
         if source_id == target_id:
@@ -1173,7 +1227,13 @@ class MemoryService:
 
     def select_activity_scope_in(self, tx, source_id: str, target_id: str) -> None:
         """意图和进度限制派生范围及遗忘传播，但不能伪装成独立事实证据。"""
+        self.lifecycle.check_admission(tx, target_id)
+        self._inherit_activity_scope_in(tx, source_id, target_id)
+
+    def _inherit_activity_scope_in(self, tx, source_id: str, target_id: str) -> None:
+        """保存已确认的同受众范围依赖，也可用于尚未运行的持久目标。"""
         self._assert_context(tx, source_id, activity_versions=False)
+        self._assert_context(tx, target_id, activity_versions=False)
         source = tx.execute("SELECT * FROM activities WHERE id=?", (source_id,)).fetchone()
         if not source or self._audience(tx, target_id) != (source["conversation_id"] or "@self"):
             raise ContextInvalidated("活动意图不属于当前受众")
@@ -1196,7 +1256,7 @@ class MemoryService:
                 timestamp(self.clock.now()),
             ),
         )
-        self.select_sources_in(tx, target_id, [key], activity_versions=False)
+        tx.execute("INSERT OR IGNORE INTO activity_sources VALUES(?,?)", (target_id, key))
         # 让范围来源的遗忘同时到达拥有该目标的活动，不随版本变化换一个根来源。
         tx.execute("INSERT OR IGNORE INTO activity_sources VALUES(?,?)", (source_id, key))
 

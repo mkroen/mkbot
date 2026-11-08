@@ -4,6 +4,7 @@ from datetime import UTC, date, datetime, timedelta
 from zoneinfo import ZoneInfo
 
 import pytest
+from conftest import restore_v13_plan_schema
 from pydantic import ValidationError
 from test_model_gateway import MESSAGES, ScriptedProvider, answer, configured
 from test_scheduler import setting
@@ -446,6 +447,7 @@ def test_v10_upgrade_initializes_without_replaying_past_effects(tmp_path, clock)
     path = first.db.path
     first.close()
     with sqlite3.connect(path) as connection:
+        restore_v13_plan_schema(connection)
         connection.execute("DROP TABLE memory_reviews")
         connection.execute("DROP TABLE memory_comparisons")
         connection.execute("DROP INDEX memory_derivations_child")

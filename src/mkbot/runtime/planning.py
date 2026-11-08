@@ -12,8 +12,20 @@ class PlanProposal(StrictModel):
     goal: str = Field(min_length=1, max_length=2000)
     next_step: str = Field(min_length=1, max_length=2000)
     due_at: datetime | None = None
+    deadline_at: datetime | None = None
+    priority: int = Field(default=0, ge=-100, le=100)
+    depends_on: list[str] = Field(default_factory=list, max_length=10)
+    acceptance_criteria: str = Field(default="", max_length=2000)
+    completion_mode: Literal["reported", "evidence", "delivered", "delivered_evidence"] = "reported"
 
-    _utc = field_validator("due_at")(lambda value: utc(value) if value else None)
+    _utc = field_validator("due_at", "deadline_at")(lambda value: utc(value) if value else None)
+
+    @field_validator("depends_on")
+    @classmethod
+    def unique_dependencies(cls, value):
+        if len(set(value)) != len(value) or any(not x.strip() or len(x) > 200 for x in value):
+            raise ValueError("前置目标编号不能为空、重复或过长")
+        return value
 
     @field_validator("goal")
     @classmethod
@@ -31,6 +43,15 @@ class PlanProposal(StrictModel):
 
 class ManualPlan(PlanProposal):
     conversation_id: str | None = Field(default=None, min_length=1, max_length=200)
+    beneficiary_id: str | None = Field(default=None, pattern=r"^[^/\s]+/[^\s]+$", max_length=200)
+    commitment_note: str = Field(default="", max_length=2000)
+
+
+class PlanPromise(PlanProposal):
+    beneficiary_id: str = Field(pattern=r"^[^/\s]+/[^\s]+$", max_length=200)
+    deadline_at: datetime
+    acceptance_criteria: str = Field(min_length=1, max_length=2000)
+    completion_mode: Literal["delivered", "delivered_evidence"] = "delivered"
 
 
 class PlanEdit(PlanProposal):
@@ -38,6 +59,10 @@ class PlanEdit(PlanProposal):
     expected_version: int = Field(ge=1)
     progress: str = Field(default="", max_length=4000)
     status: Literal["waiting", "paused", "completed", "cancelled"] = "waiting"
+    beneficiary_id: str | None = Field(default=None, pattern=r"^[^/\s]+/[^\s]+$", max_length=200)
+    commitment_note: str = Field(default="", max_length=2000)
+    completion_note: str = Field(default="", max_length=2000)
+    completion_receipt: str = Field(default="", max_length=2000)
 
     @model_validator(mode="after")
     def consistent(self):
@@ -46,12 +71,18 @@ class PlanEdit(PlanProposal):
         return self
 
 
+class PlanContinue(StrictModel):
+    expected_version: int = Field(ge=1)
+
+
 class PlanOutcome(StrictModel):
     decision: Literal["continue", "pause", "completed", "cancelled"]
     result: str = Field(min_length=1, max_length=2000)
     progress: str = Field(min_length=1, max_length=4000)
     next_step: str = Field(default="", max_length=2000)
     due_at: datetime | None = None
+    evidence_refs: list[str] = Field(default_factory=list, max_length=10)
+    delivery_text: str = Field(default="", max_length=6000)
 
     _utc = field_validator("due_at")(lambda value: utc(value) if value else None)
 

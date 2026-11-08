@@ -42,6 +42,7 @@ class RelationshipSettings(StrictModel):
     affinity_daily: float = Field(default=10, ge=0, le=100)
     trust_daily: float = Field(default=10, ge=0, le=100)
     attention_bonus: float = Field(default=10, ge=0, le=15)
+    commitment_bonus: float = Field(default=5, ge=0, le=10)
     context_people: int = Field(default=6, ge=1, le=20)
     profile_items: int = Field(default=5, ge=0, le=20)
     context_chars: int = Field(default=8000, ge=1000, le=30000)
@@ -168,6 +169,7 @@ class RelationshipService:
                 "audience": audience,
                 "changes": changes,
                 "evidence_count": len(view["evidence"]),
+                "commitments": self.k.commitments.for_person_in(tx, subject, audience),
             }
 
     def list(self, query: str = "", offset: int = 0) -> list[dict]:
@@ -443,6 +445,8 @@ class RelationshipService:
             audience = self.k.memory._audience(tx, activity_id)
             output = []
             remaining = settings.context_chars
+            commitment_budget = min(2400, remaining // 3)
+            remaining -= commitment_budget
             for subject in list(dict.fromkeys(subjects))[: settings.context_people]:
                 self._ensure(tx, subject)
                 view = self._view(tx, subject, audience)
@@ -479,11 +483,15 @@ class RelationshipService:
                         "memory_selections(activity_id,memory_id,revision) VALUES(?,?,?)",
                         (activity_id, memory["id"], memory["revision"]),
                     )
+                commitments, commitment_budget = self.k.commitments.context_in(
+                    tx, activity_id, subject, commitment_budget
+                )
                 output.append(
                     {
                         "subject_id": subject,
                         "scores": view["scores"],
                         "profile_and_reasons": snippets,
+                        "commitments": commitments,
                     }
                 )
             return output

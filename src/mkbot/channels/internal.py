@@ -203,6 +203,8 @@ class InternalChat:
                     "sequence": row["seq"] or 0,
                     "status": "sent",
                     "activity_id": row["activity_id"],
+                    "plan_change": self.k.plans.changes.chat_action(row["id"], conversation_id),
+                    "commitment": self.k.commitments.chat_action(row["id"], conversation_id),
                 }
             )
         activities = []

@@ -4,6 +4,7 @@ import sqlite3
 from datetime import timedelta
 
 import pytest
+from conftest import restore_v13_plan_schema
 from test_consolidation import result, setup
 from test_model_gateway import ScriptedProvider
 from test_scheduler import setting
@@ -391,6 +392,7 @@ def test_v9_upgrade_and_restart_preserve_self_memories_and_work(tmp_path, clock)
     path = old.db.path
     old.close()
     with sqlite3.connect(path) as connection:
+        restore_v13_plan_schema(connection)
         connection.execute("DROP TABLE memory_reviews")
         connection.execute("DROP TABLE memory_comparisons")
         connection.execute("DROP INDEX memory_derivations_child")

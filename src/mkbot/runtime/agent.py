@@ -50,16 +50,17 @@ class AgentLoop:
         k = self.kernel
         activity = k.activities.get(activity_id)
         root = activity["root_id"]
-        settings = ExecutionSettings.model_validate(k.config.get("execution")["content"])
         now = k.clock.now()
         with k.db.transaction() as tx:
+            allowance = k.root_budgets.ensure_in(tx, root)
+            settings = ExecutionSettings.model_validate(allowance["execution_settings"])
             tx.execute(
                 "INSERT OR IGNORE INTO run_guards(root_id,limits,deadline_at,started_at) "
                 "VALUES(?,?,?,?)",
                 (
                     root,
                     settings.model_dump_json(),
-                    timestamp(now + timedelta(seconds=settings.max_seconds)),
+                    timestamp(now + timedelta(seconds=allowance["limits"]["seconds"])),
                     timestamp(now),
                 ),
             )
@@ -99,16 +100,34 @@ class AgentLoop:
             guard = tx.execute(
                 "SELECT deadline_at FROM run_guards WHERE root_id=?", (root,)
             ).fetchone()
+            limits = k.root_budgets.limits_in(tx, root)
             if guard["deadline_at"] <= timestamp(k.clock.now()):
-                raise BudgetExceeded("该轮活动已到持续时间上限")
+                raise BudgetExceeded(
+                    "该轮活动已到持续时间上限",
+                    scope="root:" + root,
+                    metric="seconds",
+                    limit=limits["seconds"],
+                    used=limits["seconds"]
+                    + (
+                        k.clock.now() - datetime.fromisoformat(guard["deadline_at"])
+                    ).total_seconds(),
+                    requested=0,
+                )
             seen = tx.execute(
                 "SELECT 1 FROM run_steps WHERE root_id=? AND step_key=?", (root, key)
             ).fetchone()
             if seen:
                 return
             steps = tx.execute("SELECT steps FROM activities WHERE id=?", (root,)).fetchone()[0]
-            if steps >= settings.max_steps:
-                raise BudgetExceeded("该轮活动累计执行步骤已达上限")
+            if steps >= limits["steps"]:
+                raise BudgetExceeded(
+                    "该轮活动累计执行步骤已达上限",
+                    scope="root:" + root,
+                    metric="steps",
+                    limit=limits["steps"],
+                    used=steps,
+                    requested=1,
+                )
             tx.execute("INSERT INTO run_steps VALUES(?,?)", (root, key))
             tx.execute("UPDATE activities SET steps=steps+1 WHERE id=?", (root,))
 
@@ -201,8 +220,16 @@ class AgentLoop:
             guard = tx.execute(
                 "SELECT context_refreshes FROM run_guards WHERE root_id=?", (activity["root_id"],)
             ).fetchone()
-            if guard[0] >= settings.max_context_refreshes:
-                raise BudgetExceeded("该根活动的近况刷新次数已达上限，请核对后另行安排")
+            limit = k.root_budgets.limits_in(tx, activity["root_id"])["context_refreshes"]
+            if guard[0] >= limit:
+                raise BudgetExceeded(
+                    "该根活动的近况刷新次数已达上限，请核对后另行安排",
+                    scope="root:" + activity["root_id"],
+                    metric="context_refreshes",
+                    limit=limit,
+                    used=guard[0],
+                    requested=1,
+                )
             updated = state | {
                 "decision": state["decision"] + 1,
                 "pending": None,
@@ -222,6 +249,10 @@ class AgentLoop:
             )
             tx.execute(
                 "UPDATE activity_context_refs SET historical=1 WHERE activity_id=?", (activity_id,)
+            )
+            tx.execute(
+                "UPDATE activity_commitment_refs SET historical=1 WHERE activity_id=?",
+                (activity_id,),
             )
             tx.execute(
                 "UPDATE activity_decisions SET status='invalidated',payload='{}' "
@@ -323,7 +354,7 @@ class AgentLoop:
             delivery = k.outbox.enqueue(
                 action_key,
                 activity["conversation_id"],
-                {"text": text},
+                k.plans.delivery_payload(activity_id, text),
                 activity_id=activity_id,
             )
             state["result"] = {"text": text, "delivery_id": delivery["id"]}
@@ -391,8 +422,12 @@ class AgentLoop:
                 try:
                     state = self._begin_refresh(activity_id, state, settings)
                 except AdmissionDenied as blocked:
+                    if isinstance(blocked, BudgetExceeded):
+                        k.root_budgets.record_block(activity_id, blocked)
                     return self._stop(activity_id, state, str(blocked))
             except (BudgetExceeded, ContextInvalidated) as exc:
+                if isinstance(exc, BudgetExceeded):
+                    k.root_budgets.record_block(activity_id, exc)
                 if isinstance(exc, ContextInvalidated):
                     k.memory.invalidate_context(activity_id, str(exc))
                 self._pause_clock(activity_id)
@@ -407,7 +442,11 @@ class AgentLoop:
                     state = self._finish_refresh(activity_id, state)
                 decision = k.scheduler.decision(activity_id)
                 if decision:
-                    text = decision["data"].get("text", "") if decision["kind"] == "chat" else ""
+                    text = (
+                        decision["data"].get("delivery_text", "")
+                        if decision["kind"] == "plan"
+                        else decision["data"].get("text", "")
+                    )
                     return self._complete(activity, state, root, settings, text)
                 if state["pending"] is None:
                     key = f"{activity_id}:decision:{state['decision']}"
@@ -508,6 +547,8 @@ class AgentLoop:
                 try:
                     state = self._begin_refresh(activity_id, state, settings)
                 except (BudgetExceeded, AdmissionDenied) as blocked:
+                    if isinstance(blocked, BudgetExceeded):
+                        k.root_budgets.record_block(activity_id, blocked)
                     return self._stop(activity_id, state, str(blocked))
             except ContextInvalidated as exc:
                 k.memory.invalidate_context(activity_id, str(exc))
@@ -520,6 +561,8 @@ class AgentLoop:
             except ModelUnavailable as exc:
                 return self._stop(activity_id, state, str(exc), retry_at=exc.retry_at)
             except (BudgetExceeded, AdmissionDenied, ToolOutcomeUnknown, NotFound) as exc:
+                if isinstance(exc, BudgetExceeded):
+                    k.root_budgets.record_block(activity_id, exc)
                 return self._stop(activity_id, state, str(exc))
             except Exception:
                 with k.db.transaction() as tx:

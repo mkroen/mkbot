@@ -34,7 +34,12 @@ class AdmissionDenied(MkbotError):
 
 
 class BudgetExceeded(AdmissionDenied):
-    pass
+    def __init__(
+        self, message="额度不足", *, scope=None, metric=None, limit=None, used=None, requested=None
+    ):
+        super().__init__(message)
+        self.scope, self.metric = scope, metric
+        self.limit, self.used, self.requested = limit, used, requested
 
 
 class UnsupportedSchema(MkbotError):

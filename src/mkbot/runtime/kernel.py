@@ -5,6 +5,8 @@ import json
 from pathlib import Path
 
 from mkbot.accounting.budgets import BudgetManager
+from mkbot.accounting.renewal_contracts import RenewalPolicy
+from mkbot.accounting.root_budgets import RootBudgets
 from mkbot.actions.outbox import Outbox
 from mkbot.assets.service import AssetService
 from mkbot.channels.internal import InternalChat
@@ -31,6 +33,7 @@ from mkbot.plugins.relationships import relationships_plugin
 from mkbot.runtime.activities import ActivityService
 from mkbot.runtime.agent import AgentLoop, ExecutionSettings
 from mkbot.runtime.clock import Clock, SystemClock
+from mkbot.runtime.commitments import Commitments
 from mkbot.runtime.context import ContextBuilder
 from mkbot.runtime.coordinator import Coordinator
 from mkbot.runtime.inbox import InboxService
@@ -119,6 +122,13 @@ class Kernel:
             self.relationships = RelationshipService(self)
             self.memory.on_invalidate = self.relationships.invalidate_refs
             self.plans = PlanService(self)
+            self.commitments = Commitments(self)
+            try:
+                self.config.get("renewal")
+            except NotFound:
+                self.config.put("renewal", RenewalPolicy().model_dump(), 0)
+            self.root_budgets = RootBudgets(self)
+            self.budgets.roots = self.root_budgets
             self.assets = AssetService(self, data_dir / "assets")
             self.chat = InternalChat(self)
             self.models = ModelGateway(self.lifecycle, self.config, self.budgets)
@@ -155,6 +165,7 @@ class Kernel:
         self._changed.set()
 
     def on_sent(self, activity_id: str) -> None:
+        self.plans.reconcile()
         self.relationships.commit(activity_id)
         self.affect.commit(activity_id)
         self.memory.commit_uses(activity_id)

@@ -48,43 +48,50 @@ class Outbox:
         *,
         activity_id: str | None = None,
     ) -> dict:
-        if not action_key or not conversation_id:
-            raise ValueError("投递需要行动 ID 与目标会话")
-        content, now = encode(payload), timestamp(self.clock.now())
         refs = self.context_provider(activity_id) if activity_id and self.context_provider else []
         if activity_id and self.context_validator:
             self.context_validator(activity_id, refs)
         with self.db.transaction() as tx:
-            self._check_audience(tx, activity_id, conversation_id)
-            existing = tx.execute(
-                "SELECT * FROM deliveries WHERE action_key=?", (action_key,)
-            ).fetchone()
-            if existing:
-                if (
-                    existing["conversation_id"] != conversation_id
-                    or existing["payload"] != content
-                    or existing["activity_id"] != activity_id
-                ):
-                    raise Conflict("同一行动 ID 不能对应不同投递")
-                return self.get(existing["id"])
-            self.lifecycle.check_admission(tx, activity_id)
-            delivery_id = str(uuid4())
-            tx.execute(
-                "INSERT INTO deliveries(id,action_key,activity_id,conversation_id,payload,"
-                "created_at,updated_at,memory_refs) VALUES(?,?,?,?,?,?,?,?)",
-                (
-                    delivery_id,
-                    action_key,
-                    activity_id,
-                    conversation_id,
-                    content,
-                    now,
-                    now,
-                    encode(refs),
-                ),
+            delivery_id = self._enqueue_in(
+                tx, action_key, conversation_id, payload, activity_id, refs
             )
-            audit(tx, "delivery.queued", delivery_id, {"action_key": action_key}, now)
         return self.get(delivery_id)
+
+    def _enqueue_in(self, tx, action_key, conversation_id, payload, activity_id, refs) -> str:
+        """内部事务入口；调用者须先在同一事务核对上下文和来源。"""
+        if not action_key or not conversation_id:
+            raise ValueError("投递需要行动 ID 与目标会话")
+        content, now = encode(payload), timestamp(self.clock.now())
+        self._check_audience(tx, activity_id, conversation_id)
+        existing = tx.execute(
+            "SELECT * FROM deliveries WHERE action_key=?", (action_key,)
+        ).fetchone()
+        if existing:
+            if (
+                existing["conversation_id"] != conversation_id
+                or existing["payload"] != content
+                or existing["activity_id"] != activity_id
+            ):
+                raise Conflict("同一行动 ID 不能对应不同投递")
+            return existing["id"]
+        self.lifecycle.check_admission(tx, activity_id)
+        delivery_id = str(uuid4())
+        tx.execute(
+            "INSERT INTO deliveries(id,action_key,activity_id,conversation_id,payload,"
+            "created_at,updated_at,memory_refs) VALUES(?,?,?,?,?,?,?,?)",
+            (
+                delivery_id,
+                action_key,
+                activity_id,
+                conversation_id,
+                content,
+                now,
+                now,
+                encode(refs),
+            ),
+        )
+        audit(tx, "delivery.queued", delivery_id, {"action_key": action_key}, now)
+        return delivery_id
 
     def get(self, delivery_id: str) -> dict:
         rows = self.db.rows("SELECT * FROM deliveries WHERE id=?", (delivery_id,))

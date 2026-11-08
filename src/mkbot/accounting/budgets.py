@@ -17,11 +17,19 @@ class Charge:
 class BudgetManager:
     def __init__(self, db: Database, clock: Clock) -> None:
         self.db, self.clock = db, clock
+        self.roots = None
 
     def configure(self, scope: str, metric: str, limit: int) -> None:
         if limit < 0 or not scope or not metric:
             raise ValueError("额度必须非负，且需要明确范围和计量项")
         with self.db.transaction() as tx:
+            if (
+                scope.startswith("root:")
+                and tx.execute(
+                    "SELECT 1 FROM activities WHERE id=? AND root_id=id", (scope[5:],)
+                ).fetchone()
+            ):
+                raise Conflict("根活动额度请通过续期或收回入口变更，不能覆盖累计账本")
             tx.execute(
                 "INSERT INTO budget_limits VALUES(?,?,?) ON CONFLICT(scope,metric) "
                 "DO UPDATE SET limit_value=excluded.limit_value",
@@ -56,7 +64,14 @@ class BudgetManager:
                     (charge.scope, charge.metric),
                 ).fetchone()[0]
                 if spent + charge.amount > limit["limit_value"]:
-                    raise BudgetExceeded(f"{charge.scope}/{charge.metric} 额度不足")
+                    raise BudgetExceeded(
+                        f"{charge.scope}/{charge.metric} 额度不足",
+                        scope=charge.scope,
+                        metric=charge.metric,
+                        limit=limit["limit_value"],
+                        used=spent,
+                        requested=charge.amount,
+                    )
             tx.executemany(
                 "INSERT INTO reservations(id,scope,metric,reserved,created_at) VALUES(?,?,?,?,?)",
                 [

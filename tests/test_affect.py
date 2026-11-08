@@ -3,6 +3,7 @@ import sqlite3
 from datetime import timedelta
 
 import pytest
+from conftest import restore_v13_plan_schema
 from test_memory import activity, event
 from test_model_gateway import ScriptedProvider, answer, configured
 from test_scheduler import setting
@@ -310,6 +311,7 @@ def test_restart_preserves_decay_and_v11_migration_starts_without_invented_histo
     assert recovered.affect.inspect()["scores"]["curiosity"] == 55
     recovered.close()
     with sqlite3.connect(directory / "mkbot.sqlite3") as db:
+        restore_v13_plan_schema(db)
         for table in ("affect_triggers", "affect_changes", "affect_state"):
             db.execute("DROP TABLE " + table)
         for table in ("memory_reviews", "memory_comparisons"):

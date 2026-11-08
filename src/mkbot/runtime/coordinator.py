@@ -105,27 +105,29 @@ class Coordinator:
     def _store_decision(self, activity_id: str, kind: str, payload: dict) -> dict:
         self.k.assert_context(activity_id)
         with self.db.transaction() as tx:
-            self.k.lifecycle.check_admission(tx, activity_id)
-            existing = tx.execute(
-                "SELECT * FROM activity_decisions WHERE activity_id=?", (activity_id,)
-            ).fetchone()
-            if existing and existing["status"] == "invalidated":
-                tx.execute(
-                    "UPDATE activity_decisions SET "
-                    "kind=?,payload=?,status='pending',created_at=? "
-                    "WHERE activity_id=?",
-                    (kind, encode(payload), timestamp(self.clock.now()), activity_id),
-                )
-            elif existing:
-                if existing["kind"] != kind or existing["payload"] != encode(payload):
-                    raise Conflict("本轮已经选择终止决定，不能再改写为另一种行动")
-            else:
-                tx.execute(
-                    "INSERT INTO activity_decisions(activity_id,kind,payload,created_at) "
-                    "VALUES(?,?,?,?)",
-                    (activity_id, kind, encode(payload), timestamp(self.clock.now())),
-                )
+            self._store_decision_in(tx, activity_id, kind, payload)
         return {"accepted": True, "end_activity": True}
+
+    def _store_decision_in(self, tx, activity_id: str, kind: str, payload: dict) -> None:
+        self.k.lifecycle.check_admission(tx, activity_id)
+        existing = tx.execute(
+            "SELECT * FROM activity_decisions WHERE activity_id=?", (activity_id,)
+        ).fetchone()
+        if existing and existing["status"] == "invalidated":
+            tx.execute(
+                "UPDATE activity_decisions SET kind=?,payload=?,status='pending',created_at=? "
+                "WHERE activity_id=?",
+                (kind, encode(payload), timestamp(self.clock.now()), activity_id),
+            )
+        elif existing:
+            if existing["kind"] != kind or existing["payload"] != encode(payload):
+                raise Conflict("本轮已经选择终止决定，不能再改写为另一种行动")
+        else:
+            tx.execute(
+                "INSERT INTO activity_decisions(activity_id,kind,payload,created_at) "
+                "VALUES(?,?,?,?)",
+                (activity_id, kind, encode(payload), timestamp(self.clock.now())),
+            )
 
     def choose_chat(self, activity_id: str, choice: ChatChoice) -> dict:
         jobs = self.db.rows("SELECT lane FROM scheduler_jobs WHERE activity_id=?", (activity_id,))
@@ -210,13 +212,16 @@ class Coordinator:
             row["ready_at"] = timestamp(ready)
             age = max(0, (now - oldest).total_seconds())
             # 老请求逐渐提高优先级，普通群不会永远被后到消息挤走。
-            row["relationship_bonus"] = self.k.relationships.attention(
-                json.loads(row.pop("participants"))
+            participants = json.loads(row.pop("participants"))
+            row["relationship_bonus"] = self.k.relationships.attention(participants)
+            row["commitment_bonus"] = self.k.commitments.attention(
+                row["conversation_id"], participants
             )
             row["score"] = (
                 (100 if row["directed"] else 80 if row["private"] else 20)
                 + age / 60
                 + row["relationship_bonus"]
+                + row["commitment_bonus"]
             )
         return sorted(rows, key=lambda row: (-row["score"], row["oldest"], row["conversation_id"]))
 
@@ -339,6 +344,8 @@ class Coordinator:
                 activity_id,
                 PlanOutcome.model_validate(decision["data"])
                 if decision and decision["kind"] == "plan"
+                else self.k.plans.changes.run_outcome(activity_id, decision["data"]["change_id"])
+                if decision and decision["kind"] == "plan_change"
                 else None,
             )
             if jobs and jobs[0]["lane"] == "chat":
@@ -352,7 +359,7 @@ class Coordinator:
                     result = activity["checkpoint"].get("agent", {}).get("result") or {}
                     choice = (
                         ChatChoice.model_validate(decision["data"])
-                        if decision
+                        if decision and decision["kind"] == "chat"
                         else ChatChoice(
                             decision="reply" if result.get("delivery_id") else "no_reply",
                             text=result.get("text", "") if result.get("delivery_id") else "",
@@ -410,6 +417,8 @@ class Coordinator:
                 "UPDATE scheduler_jobs SET status='done',updated_at=? WHERE activity_id=?",
                 (now, activity_id),
             )
+            self.k.plans.changes.reconcile_in(tx)
+            self.k.plans.followup.reconcile_in(tx)
         self._finish_waking()
 
     def _reconcile(self) -> None:
@@ -580,14 +589,21 @@ class Coordinator:
             return phase["wake_at"]
         settings = self.settings()
         body_due = self.k.body.next_at()
+        change_due = self.k.plans.changes.next_at()
+        commitment_due = self.k.commitments.next_at()
         if (
             not settings.enabled
             and not self.k.chat.has_work()
             and not self.k.consolidation.has_work()
         ) or phase["phase"] == "winding_down":
-            return body_due if phase["phase"] != "winding_down" else None
+            dates = [date for date in (body_due, change_due, commitment_due) if date]
+            return min(dates) if dates and phase["phase"] != "winding_down" else None
         now = self.clock.now()
         due = [body_due] if body_due else []
+        if change_due:
+            due.append(change_due)
+        if commitment_due:
+            due.append(commitment_due)
         candidates = self._candidates(runnable_only=True)
         if settings.chat_enabled or self.k.chat.has_work():
             due.extend(row["ready_at"] for row in candidates)
@@ -719,6 +735,9 @@ class Coordinator:
         if phase["phase"] == "waking" and not phase["paused"]:
             self._expire_and_wake()
         self.k.body.tick()
+        self.k.plans.changes.tick()
+        self.k.commitments.tick()
+        self.k.chat.deliver()
         self.k.consolidation.discover()
         phase, settings = self.k.lifecycle.state(), self.settings()
         if (

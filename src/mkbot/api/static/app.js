@@ -4,6 +4,10 @@ import { createSelfContext } from "./self-context.mjs";
 import { createBody } from "./body.mjs";
 import { createAffect } from "./affect.mjs";
 import { createMemoryReview } from "./memory-review.mjs";
+import { createPlanFollowup } from "./plan-followup.mjs";
+import { createPlanChanges } from "./plan-changes.mjs";
+import { createRootBudgets } from "./root-budgets.mjs";
+import { createCommitments } from "./commitments.mjs";
 const $ = (id) => document.getElementById(id);
 let token = sessionStorage.getItem("mkbot-token") || "";
 let revision = 0;
@@ -18,6 +22,7 @@ let memoryRevision = 0;
 let editingMemory = null;
 let forgettingMemory = null;
 let editingPlan = null;
+let planRows = [];
 let peopleOffset = 0;
 let selectedPerson = null;
 let editingPerson = null;
@@ -524,18 +529,19 @@ async function activities() {
     ? rows
         .map(
           (x) =>
-            `<article class="row-card"><div class="row-top"><strong>${escapeHtml(x.goal)}</strong><span class="badge">${escapeHtml(labels[x.status] || x.status)}</span></div><div class="row-meta">${escapeHtml(x.kind)} · ${when(x.created_at)} · ${x.steps} 步</div>${x.checkpoint.agent?.result?.text ? `<p>${escapeHtml(x.checkpoint.agent.result.text)}</p>` : ""}${x.checkpoint.agent?.stopped_reason ? `<p class="muted">${escapeHtml(x.checkpoint.agent.stopped_reason)}</p>` : ""}<div class="button-row">${activityButtons(x)}</div></article>`,
+            `<article class="row-card"><div class="row-top"><strong>${escapeHtml(x.goal)}</strong><span class="badge">${escapeHtml(labels[x.status] || x.status)}</span></div><div class="row-meta">${escapeHtml(x.kind)} · ${when(x.created_at)} · ${x.steps} 步</div>${x.checkpoint.agent?.result?.text ? `<p>${escapeHtml(x.checkpoint.agent.result.text)}</p>` : ""}${x.checkpoint.agent?.stopped_reason ? `<p class="muted">${escapeHtml(x.checkpoint.agent.stopped_reason)}</p>` : ""}<div class="button-row">${activityButtons(x)}<button data-root-budget="${escapeHtml(x.root_id)}" data-budget-basis="${escapeHtml(x.id)}">查看执行额度</button></div></article>`,
         )
         .join("")
     : empty("还没有运行活动");
 }
 async function plans() {
   const rows = await api("plans");
+  planRows = rows;
   const active = rows.filter(
     (item) => !["completed", "cancelled", "failed"].includes(item.status),
   );
   $("plan-summary").textContent =
-    `${active.length} 个未结束目标 · ${active.filter((item) => item.due_at).length} 个已安排时间`;
+    `${active.length} 个未结束目标 · ${active.filter((item) => item.beneficiary_id).length} 个承诺 · ${active.filter((item) => item.overdue).length} 个逾期 · ${active.filter((item) => item.blockers?.length).length} 个等待条件 · ${rows.flatMap((item) => item.changes || []).filter((c) => (c.notice ? ["pending", "sending", "failed", "unknown"].includes(c.notice.status) : ["pending", "cancelling", "cancelled"].includes(c.status))).length} 条变更告知待送达或核对`;
   $("plan-list").innerHTML =
     rows
       .map((item) => {
@@ -548,7 +554,7 @@ async function plans() {
               `<div class="plan-run"><span>${when(run.created_at)} · ${escapeHtml(labels[run.status] || run.status)}${run.reason ? ` · ${escapeHtml(run.reason)}` : ""}</span>${run.scheduler_status === "held" ? `<button data-plan-resume="${escapeHtml(run.id)}">继续这一轮</button>` : ""}</div>`,
           )
           .join("");
-        return `<article class="row-card"><div class="row-top"><strong>${escapeHtml(item.goal)}</strong><span class="badge">${escapeHtml(labels[item.status] || item.status)}</span></div><div class="row-meta">${escapeHtml(item.conversation_id || "角色自己的目标")} · ${item.due_at ? `下次 ${when(item.due_at)}` : "未安排下次时间"} · 已执行 ${item.runs.length} 轮</div><dl class="memory-details"><dt>下一步</dt><dd class="plan-text">${escapeHtml(item.next_step || "尚未安排")}</dd><dt>目前进度</dt><dd class="plan-text">${escapeHtml(item.progress || "还没有进展记录")}</dd>${item.last_result ? `<dt>最近结果</dt><dd class="plan-text">${escapeHtml(item.last_result)}</dd>` : ""}</dl>${runs ? `<details><summary>执行记录（${item.runs.length}）</summary>${runs}<button data-plan-activities>查看运行活动</button></details>` : ""}${!ended ? `<div class="button-row"><button data-plan-edit="${escapeHtml(item.id)}">编辑目标</button></div>` : ""}</article>`;
+        return `<article class="row-card" data-plan-card="${escapeHtml(item.id)}"><div class="row-top"><strong>${escapeHtml(item.goal)}</strong><span class="badge">${escapeHtml(labels[item.status] || item.status)}</span></div><div class="row-meta">${escapeHtml(item.conversation_id || "角色自己的目标")} · ${item.due_at ? `下次 ${when(item.due_at)}` : "未安排下次时间"} · 已执行 ${item.runs.length} 轮</div><dl class="memory-details"><dt>下一步</dt><dd class="plan-text">${escapeHtml(item.next_step || "尚未安排")}</dd><dt>目前进度</dt><dd class="plan-text">${escapeHtml(item.progress || "还没有进展记录")}</dd>${item.last_result ? `<dt>最近结果</dt><dd class="plan-text">${escapeHtml(item.last_result)}</dd>` : ""}</dl>${planFollowup.details(item)}${planChanges.details(item)}${commitments.details(item)}<div class="button-row"><button data-root-budget="${escapeHtml(item.root_id)}" data-budget-basis="${escapeHtml(item.id)}">查看执行额度</button></div>${runs ? `<details><summary>执行记录（${item.runs.length}）</summary>${runs}<button data-plan-activities>查看运行活动</button></details>` : ""}${!ended ? `<div class="button-row"><button data-plan-edit="${escapeHtml(item.id)}">编辑目标</button></div>` : ""}</article>`;
       })
       .join("") || empty("还没有持续目标，可以先记下一件想慢慢完成的事");
 }
@@ -569,6 +575,7 @@ function planEditor(item = null) {
   $("plan-progress").value = item?.progress || "";
   $("plan-status-field").hidden = $("plan-progress-field").hidden = !item;
   $("plan-due").disabled = Boolean(item && item.status !== "waiting");
+  planFollowup.fill(item, planRows);
   $("plan-editor").scrollIntoView({ behavior: "smooth", block: "start" });
 }
 async function inbox() {
@@ -602,6 +609,7 @@ async function usage() {
   $("usage-list").innerHTML = rows.length
     ? `<table><thead><tr><th>范围</th><th>计量项</th><th>上限</th><th>已结算</th><th>预留</th></tr></thead><tbody>${rows.map((x) => `<tr><td>${escapeHtml(x.scope)}</td><td>${escapeHtml(x.metric)}</td><td>${x.limit_value}</td><td>${x.settled}</td><td>${x.reserved}</td></tr>`).join("")}</tbody></table>`
     : empty("尚未配置资源额度");
+  await rootBudgets.load();
 }
 async function audit() {
   const rows = await api("audit");
@@ -746,6 +754,7 @@ function renderPerson(item) {
   $("person-identity").textContent = selectedPerson.subject_id;
   $("person-version").textContent = `版本 ${selectedPerson.version}`;
   $("person-scores").innerHTML = relationshipScores(item.scores);
+  $("person-commitments").innerHTML = commitments.person(item.commitments);
   $("person-preview-caption").textContent = item.audience
     ? `当前范围：${item.audience} · 仅显示该受众可用的关系依据。`
     : "管理者总览包含各个会话的有效依据。角色聊天时会按受众重新筛选。";
@@ -834,6 +843,8 @@ function fillRelationshipSettings(config) {
   $("relationship-version").textContent = `版本 ${config.revision}`;
   $("relationship-auto").checked = config.content.automatic_updates;
   $("relationship-bonus").value = config.content.attention_bonus;
+  $("relationship-commitment-bonus").value =
+    config.content.commitment_bonus ?? 5;
   for (const axis of Object.keys(relationshipAxes))
     for (const period of ["step", "daily"]) {
       $(`relationship-${axis}-${period}`).value =
@@ -923,6 +934,22 @@ const memoryReview = createMemoryReview({
   escapeHtml,
   when,
   memoryCard,
+});
+const rootBudgets = createRootBudgets({
+  api,
+  action,
+  notice,
+  navigate,
+  escapeHtml,
+  when,
+  openPlan: async (id) => {
+    await navigate("plans");
+    planEditor(await api(`plans/${id}`));
+  },
+  openRecovery: async (id) => {
+    await navigate("overview");
+    await openRecovery(id);
+  },
 });
 const loaders = {
   chat: () => chat.enter(),
@@ -1118,6 +1145,29 @@ $("activity-form").addEventListener("submit", (e) => {
     notice("活动已保存");
   });
 });
+const planFollowup = createPlanFollowup({ escapeHtml, when, localDate });
+const commitments = createCommitments({
+  api,
+  action,
+  notice,
+  when,
+  refresh: loadView,
+  openPlan: async (id) => {
+    await navigate("plans");
+    document
+      .querySelector(`[data-plan-card="${CSS.escape(id)}"]`)
+      ?.scrollIntoView({ behavior: "smooth", block: "start" });
+  },
+});
+const planChanges = createPlanChanges({
+  api,
+  action,
+  notice,
+  refresh: plans,
+  escapeHtml,
+  when,
+  localDate,
+});
 $("plan-new").addEventListener("click", () => planEditor());
 $("plan-editor-close").addEventListener("click", () => {
   $("plan-editor").hidden = true;
@@ -1132,10 +1182,13 @@ $("plan-form").addEventListener("submit", (event) => {
   event.preventDefault();
   action(async () => {
     const data = {
+      ...planFollowup.read(),
       goal: $("plan-goal").value,
       next_step: $("plan-next").value,
       due_at: $("plan-due").value
-        ? new Date($("plan-due").value).toISOString()
+        ? editingPlan && $("plan-due").value === localDate(editingPlan.due_at)
+          ? editingPlan.due_at
+          : new Date($("plan-due").value).toISOString()
         : null,
     };
     if (editingPlan) {
@@ -1144,6 +1197,8 @@ $("plan-form").addEventListener("submit", (event) => {
         expected_version: editingPlan.version,
         progress: $("plan-progress").value,
         status: $("plan-status").value,
+        completion_note: $("plan-completion-note").value,
+        completion_receipt: $("plan-completion-receipt").value,
       });
     } else {
       await api("plans", "POST", {
@@ -1162,7 +1217,14 @@ $("plan-list").addEventListener("click", (event) => {
   action(async () => {
     if (button.dataset.planEdit)
       planEditor(await api(`plans/${button.dataset.planEdit}`));
-    else if (button.dataset.planResume) {
+    else if (button.dataset.planRetry) {
+      await api(
+        `plans/${button.dataset.planId}/deliveries/${button.dataset.planRetry}/retry`,
+        "POST",
+      );
+      await plans();
+      notice("已重新排队原投递，目标执行不会重做");
+    } else if (button.dataset.planResume) {
       await api(`scheduler/${button.dataset.planResume}/resume`, "POST");
       await plans();
       notice("已接回原来的执行轮次，累计额度保留");
@@ -1582,6 +1644,7 @@ $("relationship-settings-form").addEventListener("submit", (e) => {
       ...relationshipContent,
       automatic_updates: $("relationship-auto").checked,
       attention_bonus: Number($("relationship-bonus").value),
+      commitment_bonus: Number($("relationship-commitment-bonus").value),
     };
     for (const axis of Object.keys(relationshipAxes))
       for (const period of ["step", "daily"]) {

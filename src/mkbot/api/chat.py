@@ -10,7 +10,9 @@ from mkbot.assets.service import MAX_FILE_BYTES
 from mkbot.channels.internal import ChatMessage, ConversationEdit
 from mkbot.domain.errors import NotFound
 from mkbot.domain.models import StrictModel
+from mkbot.runtime.commitment_contracts import CommitmentFeedback
 from mkbot.runtime.kernel import Kernel
+from mkbot.runtime.plan_change_contracts import PlanChangeResponse
 
 
 class NewConversation(StrictModel):
@@ -42,6 +44,20 @@ def create_chat_router(kernel_dependency) -> APIRouter:
     @router.post("/conversations/{conversation_id}/messages", status_code=201)
     async def send(conversation_id: str, request: ChatMessage, k: KernelDependency):
         return k.chat.send(conversation_id, request)
+
+    @router.post("/conversations/{conversation_id}/plan-changes/{change_id}/response")
+    async def respond_change(
+        conversation_id: str, change_id: str, request: PlanChangeResponse, k: KernelDependency
+    ):
+        k.chat.get(conversation_id)
+        return k.plans.changes.respond(change_id, request, conversation_id=conversation_id)
+
+    @router.post("/conversations/{conversation_id}/commitments/{plan_id}/feedback")
+    async def feedback(
+        conversation_id: str, plan_id: str, request: CommitmentFeedback, k: KernelDependency
+    ):
+        k.chat.get(conversation_id)
+        return k.commitments.respond(plan_id, request, conversation_id=conversation_id)
 
     @router.post("/conversations/{conversation_id}/assets", status_code=201)
     async def upload(

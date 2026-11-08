@@ -8,7 +8,7 @@ from datetime import timedelta
 from uuid import uuid4
 
 from mkbot.accounting.budgets import BudgetManager, Charge
-from mkbot.domain.errors import Conflict, ContextInvalidated, NotFound
+from mkbot.domain.errors import BudgetExceeded, Conflict, ContextInvalidated, NotFound
 from mkbot.models.contracts import (
     GatewaySettings,
     Message,
@@ -300,8 +300,12 @@ class ModelGateway:
         day = self.clock.now().date().isoformat()
         scopes = [f"day:{day}", f"root:{root}"]
         self.budgets.configure(scopes[0], "micro_usd", settings.daily_limit_micro_usd)
-        self.budgets.configure(scopes[1], "micro_usd", settings.root_limit_micro_usd)
-        self.budgets.configure(scopes[1], "model_attempts", settings.root_call_limit)
+        if self.budgets.roots is None:
+            raise Conflict("根活动预算服务尚未初始化")
+        self.budgets.roots.ensure(
+            root,
+            models_snapshot={"content": settings.model_dump(mode="json"), "revision": revision},
+        )
         if activity["origin"] == "autonomous" or parent["origin"] == "autonomous":
             scopes.append(f"autonomous-day:{day}")
             self.budgets.configure(
@@ -334,8 +338,10 @@ class ModelGateway:
         work_id = self.lifecycle.start_work("model", activity_id)
         try:
             self.budgets.reserve(attempt_id, charges)
-        except BaseException:
+        except BaseException as exc:
             self.lifecycle.finish_work(work_id, "failed", detail="请求尚未发出，预算预留未通过")
+            if isinstance(exc, BudgetExceeded):
+                self.budgets.roots.record_block(activity_id, exc)
             raise
         try:
             with self.db.transaction() as tx:
