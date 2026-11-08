@@ -4,11 +4,10 @@ from __future__ import annotations
 
 import json
 import math
-import re
 from datetime import datetime, timedelta
 from uuid import uuid4
 
-from mkbot.domain.errors import Conflict, ContextInvalidated, NotFound
+from mkbot.domain.errors import Conflict, ContextInvalidated, NotFound, StaleActivityContext
 from mkbot.memory.contracts import (
     ManualMemory,
     MemoryEdit,
@@ -16,6 +15,7 @@ from mkbot.memory.contracts import (
     MemoryRef,
     MemorySettings,
 )
+from mkbot.memory.retrieval import match, normalize, terms
 from mkbot.runtime.clock import timestamp
 from mkbot.runtime.lifecycle import Lifecycle, audit
 from mkbot.storage.config import ConfigStore
@@ -45,6 +45,7 @@ def intersection(scopes: list[list[str]]) -> list[str]:
 class MemoryService:
     def __init__(self, lifecycle: Lifecycle, config: ConfigStore) -> None:
         self.on_invalidate = None
+        self.review_service = None
         self.lifecycle, self.db, self.clock, self.config = (
             lifecycle,
             lifecycle.db,
@@ -229,19 +230,93 @@ class MemoryService:
             raise NotFound("活动不存在")
         return row[0] or "@self"
 
-    def _usable(self, row: dict, audience: str) -> bool:
+    def _usable(self, row: dict, audience: str, *, review_hold: bool = True) -> bool:
         now = timestamp(self.clock.now())
-        return (
+        valid = (
             row["status"] == "active"
             and row["valid_from"] <= now
             and (row["valid_until"] is None or row["valid_until"] > now)
             and allows(row["use_scope"], audience)
             and (audience == "@self" or allows(row["disclosure_scope"], audience))
         )
+        if not valid or not review_hold or row["kind"] == "boundary":
+            return valid
+        return not self._review_holds(row, audience)
+
+    def _review_holds(self, row: dict, audience: str) -> set[str]:
+        now = timestamp(self.clock.now())
+        # 有分歧的候选仅影响能看见候选的受众，不能泄露另一私聊是否提出了更正。
+        held = self.db.rows(
+            "WITH RECURSIVE ancestors(id) AS (SELECT ? UNION SELECT d.parent_id "
+            "FROM memory_derivations d JOIN ancestors a ON d.child_id=a.id WHERE d.kind='content') "
+            "SELECT r.id,r.revision FROM memory_reviews r JOIN memories c ON c.id=r.candidate_id "
+            "JOIN memories e ON e.id=r.existing_id WHERE r.status='pending' "
+            "AND r.relation IN ('conflict','update') AND r.existing_id IN ancestors "
+            "AND e.status='active' AND e.revision=r.existing_revision "
+            "AND c.status='pending' AND c.revision=r.candidate_revision "
+            "AND c.valid_from<=? AND (c.valid_until IS NULL OR c.valid_until>?) "
+            "AND EXISTS(SELECT 1 FROM json_each(c.use_scope) WHERE value IN ('*',?)) "
+            "AND (?='@self' OR EXISTS(SELECT 1 FROM json_each(c.disclosure_scope) "
+            "WHERE value IN ('*',?)))",
+            (row["id"], now, now, audience, audience, audience),
+        )
+        return {item["id"] + ":" + str(item["revision"]) for item in held}
+
+    def acknowledge_review_holds_in(self, tx, activity_id: str) -> None:
+        audience = self._audience(tx, activity_id)
+        for ref in self.references(activity_id):
+            row = self._row(tx, ref["id"])
+            held = self._review_holds(row, audience)
+            if not held:
+                continue
+            tx.execute(
+                "INSERT INTO memory_comparisons(activity_id,memory_id,revision,scope_only,"
+                "acknowledged_holds) VALUES(?,?,?,1,?) ON CONFLICT(activity_id,memory_id) "
+                "DO UPDATE SET acknowledged_holds=excluded.acknowledged_holds,scope_only=1",
+                (activity_id, ref["id"], ref["revision"], encode(sorted(held))),
+            )
+            tx.execute(
+                "UPDATE memory_selections SET claimed_purpose=NULL "
+                "WHERE activity_id=? AND memory_id=?",
+                (activity_id, ref["id"]),
+            )
+
+    def reviews_in_context(self, activity_id: str) -> bool:
+        with self.db.transaction() as tx:
+            audience = self._audience(tx, activity_id)
+            return any(
+                self._review_holds(self._row(tx, ref["id"]), audience)
+                for ref in self.references(activity_id)
+            )
+
+    def _scope_dependency(self, tx, parent: dict, child_id: str) -> dict:
+        key = f"scope:{child_id}:{parent['id']}:{parent['revision']}"
+        tx.execute(
+            "INSERT OR IGNORE INTO memory_sources VALUES(?,?,?,?,?,?,?,?,?,?)",
+            (
+                key,
+                "context",
+                "self",
+                None,
+                encode(parent["use_scope"]),
+                encode(parent["disclosure_scope"]),
+                parent["occurred_at"],
+                0,
+                None,
+                timestamp(self.clock.now()),
+            ),
+        )
+        return self._source(tx, key)
 
     def propose(
         self, proposal: MemoryProposal, *, activity_id: str | None = None, operator: bool = False
     ) -> dict:
+        if proposal.supersedes and not operator:
+            if not activity_id:
+                raise ValueError("记忆提议需要真实活动")
+            if self.review_service is None:
+                raise Conflict("记忆核对服务尚未装配")
+            return self.review_service.propose_update(activity_id, proposal)
         with self.db.transaction() as tx:
             memory_id = self._propose(tx, proposal, activity_id=activity_id, operator=operator)
         return self.get(memory_id)
@@ -263,6 +338,7 @@ class MemoryService:
         activity_id: str | None = None,
         operator: bool = False,
         pending: bool = False,
+        scope_only_ids: set[str] | None = None,
     ) -> str:
         if not operator and not activity_id:
             raise ValueError("记忆提议需要真实活动或操作者身份")
@@ -271,9 +347,19 @@ class MemoryService:
             raise ValueError("新记忆的有效期已经结束")
         memory_id = str(uuid4())
         audience = self._audience(tx, activity_id) if activity_id else "@self"
+        scope_only_ids = set(scope_only_ids or [])
+        if activity_id:
+            for item in tx.execute(
+                "SELECT memory_id FROM memory_comparisons WHERE activity_id=? AND scope_only=1",
+                (activity_id,),
+            ):
+                parent = self._row(tx, item[0])
+                if self._review_holds(parent, audience):
+                    scope_only_ids.add(parent["id"])
         if not operator:
             self.lifecycle.check_admission(tx, activity_id)
-        roots, parents, use_scopes, disclosure_scopes = {}, [], [], []
+        roots, parents, scope_parents, use_scopes, disclosure_scopes = {}, [], [], [], []
+        explicit_evidence = set()
         refs = set(proposal.source_refs)
         if not operator:
             self._assert_context(tx, activity_id)
@@ -283,26 +369,39 @@ class MemoryService:
         for ref in sorted(refs):
             if ref.startswith("memory:"):
                 parent = self._row(tx, ref[7:])
-                if not self._usable(parent, audience) and not operator:
+                if not self._usable(parent, audience, review_hold=False) and not operator:
                     raise Conflict("派生记忆来源不在当前可用范围")
                 if parent["status"] != "active":
                     raise Conflict("不能从失效记忆生成新的记录")
                 if parent["valid_until"] and parent["valid_until"] <= now:
                     raise Conflict("不能从已过期记忆生成新的记录")
-                parents.append(parent)
                 use_scopes.append(parent["use_scope"])
                 disclosure_scopes.append(parent["disclosure_scope"])
+                if scope_only_ids and parent["id"] in scope_only_ids:
+                    scope_parents.append(parent)
+                    scope_source = self._scope_dependency(tx, parent, memory_id)
+                    roots[scope_source["id"]] = scope_source
+                    continue
+                parents.append(parent)
                 for root in parent["source_refs"]:
                     roots[root] = self._source(tx, root)
+                    if ref in proposal.source_refs and roots[root]["independent"]:
+                        explicit_evidence.add(root)
             else:
                 source = self._source(tx, ref)
                 roots[ref] = source
                 use_scopes.append(source["use_scope"])
                 disclosure_scopes.append(source["disclosure_scope"])
-        inherited_use, inherited_disclosure = (
-            intersection(use_scopes),
-            intersection(disclosure_scopes),
-        )
+                if ref in proposal.source_refs and source["independent"]:
+                    explicit_evidence.add(ref)
+        inherited_use = intersection(use_scopes)
+        if audience == "@self" and allows(inherited_use, "@self"):
+            # @self 不向外表达；已经允许内部理解的资料可收紧为仅内部保存。
+            disclosure_scopes = [
+                ["*"] if "*" in scope else sorted(set(scope) | {"@self"})
+                for scope in disclosure_scopes
+            ]
+        inherited_disclosure = intersection(disclosure_scopes)
         use_scope = proposal.use_scope or inherited_use
         disclosure_scope = proposal.disclosure_scope or inherited_disclosure
         if not subset(use_scope, inherited_use) or not subset(
@@ -314,10 +413,11 @@ class MemoryService:
             or (audience != "@self" and not allows(disclosure_scope, audience))
         ):
             raise Conflict("来源不允许用于当前会话")
-        if not roots or not any(source["independent"] for source in roots.values()):
-            raise Conflict("记忆没有独立来源")
-        kinds = {source["kind"] for source in roots.values()}
-        actors = {source["actor_id"] for source in roots.values()}
+        if not explicit_evidence:
+            raise Conflict("记忆需要明确的独立来源，活动范围不能作为事实证据")
+        evidence = {key: source for key, source in roots.items() if source["independent"]}
+        kinds = {source["kind"] for source in evidence.values()}
+        actors = {source["actor_id"] for source in evidence.values()}
         confidence = (
             "inferred"
             if proposal.kind in ("opinion", "inference")
@@ -336,8 +436,8 @@ class MemoryService:
             confidence = "inferred"
         elif any(parent["confidence"] == "operator" for parent in parents):
             confidence = "operator"
-        occurred = max(source["occurred_at"] for source in roots.values())
-        origin = next(iter(roots.values()))["conversation_id"] or "@self"
+        occurred = max(source["occurred_at"] for source in evidence.values())
+        origin = next(iter(evidence.values()))["conversation_id"] or "@self"
         expiries = [parent["valid_until"] for parent in parents if parent["valid_until"]]
         if proposal.valid_until:
             expiries.append(timestamp(proposal.valid_until))
@@ -372,11 +472,18 @@ class MemoryService:
             "INSERT INTO memory_evidence VALUES(?,?)", [(memory_id, source) for source in roots]
         )
         tx.executemany(
-            "INSERT INTO memory_derivations VALUES(?,?)",
+            "INSERT INTO memory_derivations(parent_id,child_id) VALUES(?,?)",
             [(parent["id"], memory_id) for parent in parents],
+        )
+        tx.executemany(
+            "INSERT INTO memory_derivations(parent_id,child_id,kind) VALUES(?,?,'scope')",
+            [(parent["id"], memory_id) for parent in scope_parents],
         )
         if proposal.supersedes:
             old = self._row(tx, proposal.supersedes)
+            old_content = self._descendants(tx, [old["id"]], include_scope=False)
+            if any(parent["id"] in old_content for parent in parents):
+                raise Conflict("新记录仍依赖旧内容，请通过核对合并，不能同时替代自己的依据")
             if old["revision"] != proposal.expected_revision or old["status"] != "active":
                 raise Conflict("待替代记忆的版本或状态已变化")
             if (
@@ -415,12 +522,16 @@ class MemoryService:
         self._maintain(tx)
         return memory_id
 
-    def _descendants(self, tx, ids: list[str] | set[str]) -> set[str]:
+    def _descendants(
+        self, tx, ids: list[str] | set[str], *, include_scope: bool = True
+    ) -> set[str]:
         found, pending = set(ids), list(ids)
         while pending:
             parent = pending.pop()
             for row in tx.execute(
-                "SELECT child_id FROM memory_derivations WHERE parent_id=?", (parent,)
+                "SELECT child_id FROM memory_derivations "
+                "WHERE parent_id=? AND (? OR kind='content')",
+                (parent, int(include_scope)),
             ):
                 if row[0] not in found:
                     found.add(row[0])
@@ -457,6 +568,18 @@ class MemoryService:
 
     def _invalidate_activities(self, tx, affected: set[str], reason: str) -> None:
         now = timestamp(self.clock.now())
+        pending = list(affected)
+        affected = set(affected)
+        while pending:
+            source = pending.pop()
+            for row in tx.execute(
+                "SELECT activity_id FROM activity_context_refs WHERE source_activity_id=? "
+                "UNION SELECT id FROM activities WHERE parent_id=?",
+                (source, source),
+            ).fetchall():
+                if row[0] not in affected:
+                    affected.add(row[0])
+                    pending.append(row[0])
         for activity_id in affected:
             tx.execute(
                 "INSERT OR REPLACE INTO context_invalidations VALUES(?,?,?)",
@@ -491,7 +614,7 @@ class MemoryService:
                 (activity_id,),
             )
             tx.execute(
-                "UPDATE tool_calls SET result=NULL,status=CASE WHEN status IN "
+                "UPDATE tool_calls SET result=NULL,arguments=NULL,status=CASE WHEN status IN "
                 "('succeeded','failed') THEN 'invalidated' ELSE status END WHERE "
                 "activity_id=?",
                 (activity_id,),
@@ -591,6 +714,11 @@ class MemoryService:
             self._invalidate(tx, affected, "引用的记忆已被遗忘")
             self._invalidate_activities(tx, raw_activities, "引用的原始来源已被遗忘")
             for key in affected:
+                tx.execute(
+                    "UPDATE memory_reviews SET reason='',resolution_reason='' WHERE "
+                    "candidate_id=? OR existing_id=? OR result_id=?",
+                    (key, key, key),
+                )
                 tx.execute(
                     "UPDATE memories SET "
                     "content='',subjects='[]',status='forgotten',revision=revision+1,activation=0,"
@@ -697,12 +825,21 @@ class MemoryService:
         activity_id: str | None = None,
         select: bool = False,
         limit: int | None = None,
+        max_chars: int | None = None,
+        exclude_ids: list[str] | None = None,
     ) -> list[dict]:
         settings = self.settings()
-        limit = min(limit or settings.context_max_items, settings.context_max_items)
-        terms = set(re.findall(r"[a-zA-Z0-9_]+", query.casefold()))
-        chinese = "".join(re.findall(r"[\u4e00-\u9fff]", query[:300]))
-        terms.update(chinese[i : i + 2] for i in range(len(chinese) - 1))
+        limit = min(
+            settings.context_max_items if limit is None else limit, settings.context_max_items
+        )
+        capacity = min(
+            settings.context_max_chars if max_chars is None else max_chars,
+            settings.context_max_chars,
+        )
+        if limit <= 0 or capacity <= 0:
+            return []
+        excluded = set(exclude_ids or [])
+        query_terms = terms(query)
         with self.db.transaction() as tx:
             if select:
                 if not activity_id or audience != self._audience(tx, activity_id):
@@ -711,36 +848,60 @@ class MemoryService:
                 self._assert_context(tx, activity_id)
             candidates = []
             for source in tx.execute(
-                "SELECT id FROM memories WHERE status='active' AND tier IN ('recent','long')"
+                "SELECT id,rowid AS sequence FROM memories "
+                "WHERE status='active' AND tier IN ('recent','long')"
             ).fetchall():
+                if source[0] in excluded:
+                    continue
                 row = self._row(tx, source[0])
                 if not self._usable(row, audience) or (
                     subjects and not set(subjects) & set(row["subjects"])
                 ):
                     continue
-                matches = sum(term in row["content"].casefold() for term in terms)
+                explanation = match(row["content"], query, query_terms)
+                if query.strip() and not explanation["matched_terms"]:
+                    continue
                 activation = self._activation(row, settings)
-                row["recall_score"] = (
-                    matches * 2
-                    + row["importance"]
-                    + min(activation, 2) * 0.2
-                    + (row["tier"] == "long") * 0.1
-                )
+                row["recall_score"] = explanation["relevance"]
+                row["recall_explanation"] = explanation | {
+                    "mode": "query" if query.strip() else "browse"
+                }
                 row["current_activation"] = activation
+                row["_recall_sequence"] = source["sequence"]
                 candidates.append(row)
             candidates.sort(
-                key=lambda r: (r["recall_score"], r["occurred_at"], r["id"]), reverse=True
+                key=lambda r: (
+                    r["recall_score"],
+                    r["importance"],
+                    r["current_activation"],
+                    r["tier"] == "long",
+                    r["occurred_at"],
+                    r["_recall_sequence"],
+                ),
+                reverse=True,
             )
-            selected, roots, size = [], set(), 0
+            selected, evidence_by_fact, size = [], {}, 0
             for row in candidates:
-                sources = set(row["source_refs"])
-                if sources <= roots:
+                sources = {
+                    key for key in row["source_refs"] if self._source(tx, key)["independent"]
+                }
+                # 一条消息可包含多个不同事实。同源只消除完全相同的记录，
+                # 独立证据数量与使用强化继续由根来源账本计算。
+                signature = (
+                    row["kind"],
+                    tuple(row["subjects"]),
+                    normalize(row["content"]),
+                    row["confidence"],
+                    row["valid_until"],
+                )
+                if sources <= evidence_by_fact.get(signature, set()):
                     continue
                 payload_size = len(encode(self.context_item(row)))
-                if size + payload_size > settings.context_max_chars:
+                if size + payload_size > capacity:
                     continue
                 selected.append(row)
-                roots |= sources
+                row.pop("_recall_sequence")
+                evidence_by_fact.setdefault(signature, set()).update(sources)
                 size += payload_size
                 if select:
                     tx.execute(
@@ -755,7 +916,7 @@ class MemoryService:
 
     @staticmethod
     def context_item(row: dict) -> dict:
-        return {
+        item = {
             key: row[key]
             for key in (
                 "id",
@@ -769,6 +930,13 @@ class MemoryService:
                 "source_refs",
             )
         }
+        # 范围依赖保留在服务端，不作为可引用的独立事实来源提供给模型。
+        item["source_refs"] = [
+            key
+            for key in row["source_refs"]
+            if not key.startswith(("activity:", "delivery:", "scope:"))
+        ]
+        return item
 
     def profile(self, subject: str, audience: str) -> dict:
         with self.db.transaction() as tx:
@@ -780,11 +948,17 @@ class MemoryService:
             ).fetchall()
             facts = [self._row(tx, row["id"]) for row in rows]
             facts = [row for row in facts if self._usable(row, audience)]
+            independent = {
+                source
+                for row in facts
+                for source in row["source_refs"]
+                if self._source(tx, source)["independent"]
+            }
         return {
             "subject": subject,
             "audience": audience,
             "items": [self.context_item(row) for row in facts],
-            "independent_sources": len({source for row in facts for source in row["source_refs"]}),
+            "independent_sources": len(independent),
         }
 
     def references(self, activity_id: str) -> list[dict]:
@@ -810,22 +984,37 @@ class MemoryService:
     def select_sources(self, activity_id: str, source_refs: list[str]) -> None:
         """原始上下文也有来源依赖，尚未提炼为记忆时同样响应遗忘。"""
         with self.db.transaction() as tx:
-            self.lifecycle.check_admission(tx, activity_id)
-            self._assert_context(tx, activity_id)
-            audience = self._audience(tx, activity_id)
-            for source_id in set(source_refs):
-                source = self._source(tx, source_id)
-                if not allows(source["use_scope"], audience) or (
-                    audience != "@self" and not allows(source["disclosure_scope"], audience)
-                ):
-                    raise Conflict("原始资料不允许用于当前活动")
-                tx.execute(
-                    "INSERT OR IGNORE INTO activity_sources VALUES(?,?)", (activity_id, source_id)
-                )
+            self.select_sources_in(tx, activity_id, source_refs)
 
-    def _assert_context(self, tx, activity_id: str, refs: list[dict] | None = None) -> None:
+    def select_sources_in(
+        self, tx, activity_id: str, source_refs: list[str], *, activity_versions: bool = True
+    ) -> None:
+        self.lifecycle.check_admission(tx, activity_id)
+        self._assert_context(tx, activity_id, activity_versions=activity_versions)
+        audience = self._audience(tx, activity_id)
+        for source_id in set(source_refs):
+            source = self._source(tx, source_id)
+            if not allows(source["use_scope"], audience) or (
+                audience != "@self" and not allows(source["disclosure_scope"], audience)
+            ):
+                raise Conflict("原始资料不允许用于当前活动")
+            tx.execute(
+                "INSERT OR IGNORE INTO activity_sources VALUES(?,?)", (activity_id, source_id)
+            )
+
+    def _assert_context(
+        self,
+        tx,
+        activity_id: str,
+        refs: list[dict] | None = None,
+        *,
+        activity_versions: bool = True,
+    ) -> None:
         if tx.execute(
-            "SELECT 1 FROM context_invalidations WHERE activity_id=?", (activity_id,)
+            "WITH RECURSIVE lineage(id) AS (SELECT ? UNION SELECT a.parent_id FROM activities a "
+            "JOIN lineage l ON a.id=l.id WHERE a.parent_id IS NOT NULL) "
+            "SELECT 1 FROM context_invalidations x JOIN lineage l ON x.activity_id=l.id LIMIT 1",
+            (activity_id,),
         ).fetchone():
             raise ContextInvalidated("当前活动引用的记忆已失效，需要新活动重新构建上下文")
         if tx.execute(
@@ -834,18 +1023,59 @@ class MemoryService:
             (activity_id,),
         ).fetchone():
             raise ContextInvalidated("当前活动包含已遗忘的原始资料")
+        if tx.execute(
+            "WITH RECURSIVE lineage(id) AS (SELECT ? UNION SELECT p.parent_id FROM activities p "
+            "JOIN lineage l ON p.id=l.id WHERE p.parent_id IS NOT NULL) "
+            "SELECT 1 FROM activity_context_refs r JOIN lineage l ON l.id=r.activity_id "
+            "JOIN activities a ON a.id=r.source_activity_id "
+            "WHERE EXISTS (SELECT 1 FROM context_invalidations x WHERE x.activity_id=a.id) LIMIT 1",
+            (activity_id,),
+        ).fetchone():
+            raise ContextInvalidated("引用的活动近况已变化或失效，需要重新构建上下文")
         audience = self._audience(tx, activity_id)
         if refs is None:
             refs = self.references(activity_id)
         for raw in refs:
             ref = MemoryRef.model_validate(raw)
             row = self._row(tx, ref.id)
-            if row["revision"] != ref.revision or not self._usable(row, audience):
+            if row["revision"] != ref.revision or not self._usable(
+                row, audience, review_hold=False
+            ):
                 raise ContextInvalidated("记忆版本、有效期或受众范围已变化")
+            if (
+                activity_versions
+                and not self._usable(row, audience)
+                and not tx.execute(
+                    "SELECT 1 FROM memory_consolidation_jobs WHERE activity_id=?", (activity_id,)
+                ).fetchone()
+            ):
+                acknowledged = tx.execute(
+                    "SELECT acknowledged_holds FROM memory_comparisons WHERE activity_id=? "
+                    "AND memory_id=? AND revision=?",
+                    (activity_id, row["id"], row["revision"]),
+                ).fetchone()
+                if not acknowledged or not self._review_holds(row, audience) <= set(
+                    json.loads(acknowledged[0])
+                ):
+                    raise StaleActivityContext(activity_id)
+        if activity_versions:
+            stale = tx.execute(
+                "WITH RECURSIVE lineage(id) AS (SELECT ? UNION SELECT p.parent_id "
+                "FROM activities p "
+                "JOIN lineage l ON p.id=l.id WHERE p.parent_id IS NOT NULL) "
+                "SELECT r.activity_id FROM activity_context_refs r JOIN lineage l "
+                "ON l.id=r.activity_id JOIN activities a ON a.id=r.source_activity_id "
+                "WHERE r.historical=0 AND a.version!=r.source_version LIMIT 1",
+                (activity_id,),
+            ).fetchone()
+            if stale:
+                raise StaleActivityContext(stale[0])
 
-    def assert_context(self, activity_id: str, refs: list[dict] | None = None) -> None:
+    def assert_context(
+        self, activity_id: str, refs: list[dict] | None = None, *, activity_versions: bool = True
+    ) -> None:
         with self.db.transaction() as tx:
-            self._assert_context(tx, activity_id, refs)
+            self._assert_context(tx, activity_id, refs, activity_versions=activity_versions)
 
     def select_refs(self, activity_id: str, refs: list[dict]) -> None:
         with self.db.transaction() as tx:
@@ -863,26 +1093,141 @@ class MemoryService:
         with self.db.transaction() as tx:
             self._invalidate_activities(tx, {activity_id}, reason)
 
-    def inherit_context_in(self, tx, source_id: str, target_id: str) -> None:
+    def inherit_context_in(
+        self, tx, source_id: str, target_id: str, *, output: bool = False
+    ) -> None:
         """派生计划和后续执行继承实际读过的全部资料，不能重新指定可见范围。"""
         self._assert_context(tx, source_id)
+        if source_id == target_id:
+            return
+        checkpoint = json.loads(
+            tx.execute(
+                "SELECT checkpoint FROM activities WHERE id=?",
+                (source_id,),
+            ).fetchone()[0]
+        ).get("agent", {})
+        if (output or (isinstance(checkpoint, dict) and checkpoint.get("messages"))) and not (
+            isinstance(checkpoint, dict) and checkpoint.get("scope_provenance")
+        ):
+            # 旧检查点没有完整的意图来源标记，历史材料按原会话保守继承。
+            self.select_activity_scope_in(tx, source_id, target_id)
         audience = self._audience(tx, target_id)
-        for ref in self.references(source_id):
+        references = self.references(source_id)
+        sources = self.source_references(source_id)
+        for ref in references:
             item = self._row(tx, ref["id"])
             if item["revision"] != ref["revision"] or not self._usable(item, audience):
                 raise ContextInvalidated("目标的记忆依据不允许用于当前会话")
-            tx.execute(
-                "INSERT OR IGNORE INTO memory_selections(activity_id,memory_id,revision) "
-                "VALUES(?,?,?)",
-                (target_id, ref["id"], ref["revision"]),
-            )
-        for source in self.source_references(source_id):
+        for source in sources:
             item = self._source(tx, source)
             if not allows(item["use_scope"], audience) or (
                 audience != "@self" and not allows(item["disclosure_scope"], audience)
             ):
                 raise ContextInvalidated("目标的来源不允许用于当前会话")
-            tx.execute("INSERT OR IGNORE INTO activity_sources VALUES(?,?)", (target_id, source))
+        # 全部校验后再写，调用方跳过无效候选时不会留下半份依赖。
+        tx.executemany(
+            "INSERT OR IGNORE INTO memory_selections(activity_id,memory_id,revision) VALUES(?,?,?)",
+            [(target_id, ref["id"], ref["revision"]) for ref in references],
+        )
+        tx.executemany(
+            "INSERT OR IGNORE INTO activity_sources VALUES(?,?)",
+            [(target_id, source) for source in sources],
+        )
+        for ref in tx.execute(
+            "SELECT source_activity_id,source_version FROM activity_context_refs "
+            "WHERE activity_id=?",
+            (source_id,),
+        ).fetchall():
+            if ref["source_activity_id"] == target_id:
+                continue
+            tx.execute(
+                "INSERT OR IGNORE INTO activity_context_refs VALUES(?,?,?,1)",
+                (target_id, ref["source_activity_id"], ref["source_version"]),
+            )
+
+    def select_activity_in(self, tx, source_id: str, target_id: str, version: int) -> None:
+        """工作近况是带版本的状态资料；复制依赖但不把意图登记为独立事实来源。"""
+        if source_id == target_id:
+            raise Conflict("活动不能引用自己的近况快照")
+        source = tx.execute("SELECT * FROM activities WHERE id=?", (source_id,)).fetchone()
+        target = tx.execute("SELECT * FROM activities WHERE id=?", (target_id,)).fetchone()
+        if not source or not target:
+            raise NotFound("活动不存在")
+        if source["version"] != version or source["conversation_id"] != target["conversation_id"]:
+            raise ContextInvalidated("活动近况的版本或受众不匹配")
+        existing = tx.execute(
+            "SELECT source_version,historical FROM activity_context_refs "
+            "WHERE activity_id=? AND source_activity_id=?",
+            (target_id, source_id),
+        ).fetchone()
+        if existing and not existing["historical"] and existing["source_version"] != version:
+            raise ContextInvalidated("本轮选入的活动近况已经变化")
+        self.inherit_context_in(tx, source_id, target_id)
+        self.select_activity_scope_in(tx, source_id, target_id)
+        tx.execute(
+            "INSERT INTO activity_context_refs VALUES(?,?,?,0) "
+            "ON CONFLICT(activity_id,source_activity_id) DO UPDATE SET "
+            "source_version=excluded.source_version,historical=0",
+            (target_id, source_id, version),
+        )
+
+    def select_activity_scope_in(self, tx, source_id: str, target_id: str) -> None:
+        """意图和进度限制派生范围及遗忘传播，但不能伪装成独立事实证据。"""
+        self._assert_context(tx, source_id, activity_versions=False)
+        source = tx.execute("SELECT * FROM activities WHERE id=?", (source_id,)).fetchone()
+        if not source or self._audience(tx, target_id) != (source["conversation_id"] or "@self"):
+            raise ContextInvalidated("活动意图不属于当前受众")
+        key = "activity:" + source_id
+        if tx.execute("SELECT 1 FROM memory_suppression WHERE source_id=?", (key,)).fetchone():
+            raise ContextInvalidated("活动来源已被遗忘，不能通过更新进度重新引入")
+        scope = encode([source["conversation_id"] or "@self"])
+        tx.execute(
+            "INSERT OR IGNORE INTO memory_sources VALUES(?,?,?,?,?,?,?,?,?,?)",
+            (
+                key,
+                "context",
+                "operator" if source["origin"] == "operator" else "self",
+                source["conversation_id"],
+                scope,
+                scope,
+                source["created_at"],
+                0,
+                None,
+                timestamp(self.clock.now()),
+            ),
+        )
+        self.select_sources_in(tx, target_id, [key], activity_versions=False)
+        # 让范围来源的遗忘同时到达拥有该目标的活动，不随版本变化换一个根来源。
+        tx.execute("INSERT OR IGNORE INTO activity_sources VALUES(?,?)", (source_id, key))
+
+    def select_delivery_scope_in(self, tx, delivery_id: str, target_id: str) -> None:
+        row = tx.execute("SELECT * FROM deliveries WHERE id=?", (delivery_id,)).fetchone()
+        if (
+            not row
+            or row["status"] != "sent"
+            or row["conversation_id"] != self._audience(tx, target_id)
+        ):
+            raise ContextInvalidated("历史回复不属于当前会话或尚未确认发送")
+        key = "delivery:" + delivery_id
+        if tx.execute("SELECT 1 FROM memory_suppression WHERE source_id=?", (key,)).fetchone():
+            raise ContextInvalidated("历史回复来源已被遗忘")
+        scope = encode([row["conversation_id"]])
+        tx.execute(
+            "INSERT OR IGNORE INTO memory_sources VALUES(?,?,?,?,?,?,?,?,?,?)",
+            (
+                key,
+                "context",
+                "self",
+                row["conversation_id"],
+                scope,
+                scope,
+                row["sent_at"] or row["updated_at"],
+                0,
+                None,
+                timestamp(self.clock.now()),
+            ),
+        )
+        self.select_sources_in(tx, target_id, [key])
 
     def claim_use(self, activity_id: str, memory_ids: list[str], purpose: str) -> None:
         if not purpose or len(purpose) > 500:

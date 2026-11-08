@@ -151,8 +151,17 @@ class Outbox:
                     return self.get(delivery_id)
                 raise Conflict("该投递不是待结算状态")
             tx.execute(
-                "UPDATE deliveries SET status=?,receipt=?,error=?,updated_at=? WHERE id=?",
-                (status, encode(receipt) if receipt else None, error, now, delivery_id),
+                "UPDATE deliveries SET status=?,receipt=?,error=?,updated_at=?,"
+                "sent_at=CASE WHEN ?='sent' THEN coalesce(sent_at,?) ELSE sent_at END WHERE id=?",
+                (
+                    status,
+                    encode(receipt) if receipt else None,
+                    error,
+                    now,
+                    status,
+                    now,
+                    delivery_id,
+                ),
             )
             work_status = {"sent": "succeeded", "failed": "failed", "unknown": "unknown"}[status]
             tx.execute(
@@ -179,6 +188,44 @@ class Outbox:
                 raise AdmissionDenied("只能重试已确认失败且未超过上限的投递")
             tx.execute("UPDATE deliveries SET status='pending' WHERE id=?", (delivery_id,))
             audit(tx, "delivery.retry", delivery_id, {}, timestamp(self.clock.now()))
+
+    def deliver_local(self, delivery_id: str) -> dict:
+        """内部会话的可见消息与回执在同一事务提交，不产生远端未知副作用。"""
+        snapshot = self.get(delivery_id)
+        if snapshot["activity_id"] and self.context_validator:
+            self.context_validator(snapshot["activity_id"], snapshot["memory_refs"])
+        now = timestamp(self.clock.now())
+        with self.db.transaction() as tx:
+            row = tx.execute("SELECT * FROM deliveries WHERE id=?", (delivery_id,)).fetchone()
+            if not tx.execute(
+                "SELECT 1 FROM chat_conversations WHERE id=?", (row["conversation_id"],)
+            ).fetchone():
+                raise Conflict("此会话不属于内部聊天渠道")
+            if row["status"] == "sent":
+                return self.get(delivery_id)
+            if row["status"] != "pending":
+                raise Conflict("本地投递不是待发送状态")
+            self._check_audience(tx, row["activity_id"], row["conversation_id"])
+            state = tx.execute("SELECT * FROM characters WHERE id='main'").fetchone()
+            if state["paused"] or state["phase"] == "sleeping":
+                raise AdmissionDenied("角色暂停或睡眠期间不能投递")
+            receipt = {"channel": "internal", "message_id": delivery_id}
+            tx.execute(
+                "UPDATE deliveries SET status='sent',receipt=?,sent_at=?,updated_at=?,"
+                "attempts=attempts+1 WHERE id=?",
+                (encode(receipt), now, now, delivery_id),
+            )
+            audit(tx, "delivery.local_sent", delivery_id, receipt, now)
+        if row["activity_id"] and self.on_sent:
+            from mkbot.domain.errors import ContextInvalidated
+
+            try:
+                self.on_sent(row["activity_id"])
+            except ContextInvalidated:
+                pass
+        with self.db.transaction() as tx:
+            self.lifecycle.try_sleep(tx)
+        return self.get(delivery_id)
 
     async def send(self, delivery_id: str, sender: Sender) -> dict:
         delivery = self.claim(delivery_id)

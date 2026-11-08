@@ -2,11 +2,13 @@
 
 import json
 import os
+from collections.abc import Callable
 
 import httpx
 
 from mkbot.models.contracts import (
     Endpoint,
+    ImageInput,
     ModelReply,
     ModelRequest,
     ProviderError,
@@ -30,9 +32,14 @@ ALLOWED_PARAMETERS = {
 
 class ChatCompletionProvider:
     def __init__(
-        self, endpoint: Endpoint, *, transport: httpx.AsyncBaseTransport | None = None
+        self,
+        endpoint: Endpoint,
+        *,
+        transport: httpx.AsyncBaseTransport | None = None,
+        image_loader: Callable[[ImageInput], str] | None = None,
     ) -> None:
         self.endpoint, self.transport = endpoint, transport
+        self.image_loader = image_loader
 
     async def complete(self, request: ModelRequest) -> ModelReply:
         if set(request.parameters) - ALLOWED_PARAMETERS:
@@ -46,6 +53,18 @@ class ChatCompletionProvider:
         messages = []
         for message in request.messages:
             item = {"role": message.role, "content": message.content}
+            if message.images:
+                if self.image_loader is None:
+                    raise ProviderError(
+                        "invalid_request", usage=Usage(input_tokens=0, output_tokens=0)
+                    )
+                item["content"] = [{"type": "text", "text": message.content}] + [
+                    {
+                        "type": "image_url",
+                        "image_url": {"url": self.image_loader(image), "detail": image.detail},
+                    }
+                    for image in message.images
+                ]
             if message.role == "tool":
                 if not message.tool_call_id:
                     raise ProviderError(

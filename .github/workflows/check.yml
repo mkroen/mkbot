@@ -33,5 +33,8 @@ jobs:
       - run: uv run --frozen ruff check src tests
       - run: uv run --frozen ruff format --check src tests
       - run: uv run --frozen pytest -q
+      - run: uv run --frozen mkbot memory-replay --output .data/reports/memory-replay.json
       - run: node --check src/mkbot/api/static/app.js
+      - run: node --check src/mkbot/api/static/chat.mjs
+      - run: node --test tests/test_chat_format.mjs
       - run: uv build

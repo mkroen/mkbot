@@ -96,9 +96,10 @@ class PluginContext:
         if not self._memory:
             raise RuntimeError("记忆服务尚未配置")
         item = self._memory.propose(proposal, activity_id=self.activity_id)
-        self._memory.select_refs(
-            self.activity_id, [{"id": item["id"], "revision": item["revision"]}]
-        )
+        if item["status"] == "active":
+            self._memory.select_refs(
+                self.activity_id, [{"id": item["id"], "revision": item["revision"]}]
+            )
         return item
 
     def used_memory(self, ids: list[str], purpose: str) -> None:

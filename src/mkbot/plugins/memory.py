@@ -36,7 +36,13 @@ async def remember(context: PluginContext, arguments: MemoryProposal) -> ToolRes
         # 来源/范围拒绝发生在事务中，已知没有未确认的外部副作用。
         return ToolResult(ok=False, error=str(exc))
     return ToolResult(
-        data={"id": item["id"], "revision": item["revision"], "confidence": item["confidence"]}
+        data={
+            "id": item["id"],
+            "revision": item["revision"],
+            "confidence": item["confidence"],
+            "status": item["status"],
+            "review_id": item.get("review_id"),
+        }
     )
 
 
@@ -58,7 +64,10 @@ def memory_plugin() -> Plugin:
             instructions="只使用提供的 source_ref 或 memory:记忆ID 作为依据，不编造来源。"
             "人物 ID 使用来源中的 subject_id，角色自身用 self。"
             "偏好、边界与重要经历可存 long；临时近况用 current_state 并设有效期。"
-            "派生摘要不是新证据。"
+            "派生摘要不是新证据。同一来源的不同条目不代表多次独立确认。"
+            "关键词召回没有结果时表示本次未找到依据；可以调整问题或按人物查找，不要补造往事。"
+            "更新已经读过的记录可填 supersedes 和 expected_revision；需要新的独立来源。"
+            "更新提议进入记忆核对，status=pending 表示尚未采用，不要声称已经替换旧事实。"
             "确实用到选入的记忆时标记用途；读取不会增加可信度。无需记住每句闲聊。",
         ),
         (

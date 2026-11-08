@@ -5,7 +5,8 @@
     <meta name="viewport" content="width=device-width,initial-scale=1" />
     <title>mkbot · 角色管理</title>
     <link rel="stylesheet" href="/static/style.css" />
-    <script defer src="/static/app.js"></script>
+    <link rel="stylesheet" href="/static/chat.css" />
+    <script type="module" src="/static/app.js"></script>
   </head>
   <body>
     <section id="login" class="login-shell">
@@ -34,6 +35,10 @@
         >
         <nav aria-label="主导航">
           <p class="nav-label">工作台</p>
+          <button data-view="chat">
+            <span class="nav-icon" data-icon="chat"></span
+            ><span class="nav-text">内部聊天</span>
+          </button>
           <button data-view="overview" class="selected" aria-current="page">
             <span class="nav-icon" data-icon="home"></span
             ><span class="nav-text">运行概览</span>
@@ -47,9 +52,21 @@
             ><span class="nav-text">留言收件箱</span>
           </button>
           <p class="nav-label">角色与能力</p>
+          <button data-view="self">
+            <span class="nav-icon" data-icon="person"></span
+            ><span class="nav-text">自我近况</span>
+          </button>
+          <button data-view="body">
+            <span class="nav-icon" data-icon="clock"></span
+            ><span class="nav-text">作息与状态</span>
+          </button>
           <button data-view="plans">
             <span class="nav-icon" data-icon="layers"></span
             ><span class="nav-text">目标与计划</span>
+          </button>
+          <button data-view="affect">
+            <span class="nav-icon" data-icon="layers"></span
+            ><span class="nav-text">感受与好奇</span>
           </button>
           <button data-view="persona">
             <span class="nav-icon" data-icon="person"></span
@@ -59,9 +76,17 @@
             <span class="nav-icon" data-icon="memory"></span
             ><span class="nav-text">记忆与画像</span>
           </button>
+          <button data-view="consolidation">
+            <span class="nav-icon" data-icon="memory"></span
+            ><span class="nav-text">记忆整理</span>
+          </button>
           <button data-view="people">
             <span class="nav-icon" data-icon="people"></span
             ><span class="nav-text">人物关系</span>
+          </button>
+          <button data-view="reviews">
+            <span class="nav-icon" data-icon="people"></span
+            ><span class="nav-text">记忆核对</span>
           </button>
           <button data-view="plugins">
             <span class="nav-icon" data-icon="cube"></span
@@ -70,7 +95,7 @@
           <p class="nav-label">运行管理</p>
           <button data-view="scheduler">
             <span class="nav-icon" data-icon="clock"></span
-            ><span class="nav-text">调度与作息</span>
+            ><span class="nav-text">运行调度</span>
           </button>
           <button data-view="models">
             <span class="nav-icon" data-icon="sliders"></span
@@ -136,6 +161,150 @@
             <span id="updated" class="muted"></span>
           </div>
           <div id="notice" role="status" hidden></div>
+          <section id="chat" class="view" hidden>
+            <div id="chat-layout" class="chat-layout">
+              <aside class="chat-conversations" aria-label="内部会话">
+                <div class="chat-conversation-top">
+                  <strong>对话</strong
+                  ><button id="chat-new" type="button">＋ 新对话</button>
+                </div>
+                <input
+                  id="chat-search"
+                  type="search"
+                  aria-label="搜索内部会话"
+                  placeholder="搜索对话"
+                />
+                <div id="chat-conversation-list"></div>
+                <p class="chat-side-note">保留经历，接着聊。</p>
+              </aside>
+              <div class="chat-main">
+                <header class="chat-header">
+                  <div class="chat-header-title">
+                    <button
+                      id="chat-toggle-threads"
+                      type="button"
+                      aria-label="展开会话列表"
+                    >
+                      ☰
+                    </button>
+                    <div>
+                      <h1 id="chat-title">新对话</h1>
+                      <span id="chat-lifecycle">内部会话</span>
+                    </div>
+                    <button
+                      id="chat-rename"
+                      type="button"
+                      title="重命名会话"
+                      aria-label="重命名会话"
+                    >
+                      ✎
+                    </button>
+                  </div>
+                  <button
+                    id="chat-model-settings"
+                    type="button"
+                    title="打开模型配置"
+                  >
+                    <span class="chat-model-dot"></span
+                    ><span id="chat-model">模型设置</span
+                    ><span aria-hidden="true">⌄</span>
+                  </button>
+                </header>
+                <div id="chat-model-banner" class="chat-banner" hidden>
+                  <span
+                    >先配置一个模型，就可以开始对话。已发送的消息会保留。</span
+                  ><button type="button">配置模型</button>
+                </div>
+                <div
+                  id="chat-error"
+                  class="chat-error"
+                  role="alert"
+                  hidden
+                ></div>
+                <div class="chat-feed">
+                  <div id="chat-welcome" class="chat-welcome">
+                    <div class="chat-welcome-mark">mk</div>
+                    <h2>和角色聊聊</h2>
+                    <p>
+                      聊近况、发张图片，或者一起完成一件事。<br />对话和经历会留在这里，下次可以接着聊。
+                    </p>
+                    <div>
+                      <span>文字与 Markdown</span><span>图片与文件</span
+                      ><span>可追踪的工具调用</span>
+                    </div>
+                  </div>
+                  <div
+                    id="chat-messages"
+                    role="log"
+                    aria-label="聊天消息"
+                    aria-live="polite"
+                  ></div>
+                </div>
+                <form id="chat-form" class="chat-composer">
+                  <div id="chat-draft-assets" class="chat-draft-assets"></div>
+                  <label for="chat-input" class="chat-sr-only">消息内容</label>
+                  <textarea
+                    id="chat-input"
+                    rows="2"
+                    maxlength="32000"
+                    placeholder="发消息，或粘贴、拖入图片与文件…"
+                  ></textarea>
+                  <div class="chat-composer-toolbar">
+                    <div>
+                      <button
+                        id="chat-attach"
+                        type="button"
+                        title="添加图片或文件"
+                      >
+                        ＋ 附件</button
+                      ><span id="chat-live-state">对话会自动保存</span>
+                    </div>
+                    <button
+                      id="chat-send"
+                      type="submit"
+                      class="primary"
+                      disabled
+                    >
+                      发送 ↑
+                    </button>
+                  </div>
+                  <input id="chat-files" type="file" multiple hidden />
+                  <p class="chat-input-hint">
+                    Enter 发送 · Shift + Enter 换行 · 图片 5 MiB / 文件 20 MiB
+                  </p>
+                </form>
+              </div>
+            </div>
+            <dialog id="chat-lightbox" class="chat-lightbox">
+              <div>
+                <strong id="chat-lightbox-title">图片预览</strong
+                ><button id="chat-lightbox-close" type="button">关闭</button>
+              </div>
+              <img id="chat-lightbox-image" alt="图片预览" />
+            </dialog>
+            <dialog
+              id="chat-rename-dialog"
+              class="chat-rename-dialog"
+              aria-labelledby="chat-rename-heading"
+            >
+              <h3 id="chat-rename-heading">重命名会话</h3>
+              <form id="chat-rename-form">
+                <label for="chat-rename-input">对话名称</label
+                ><input
+                  id="chat-rename-input"
+                  maxlength="100"
+                  required
+                  autocomplete="off"
+                />
+                <p id="chat-rename-error" class="error" role="alert" hidden></p>
+                <div class="button-row">
+                  <button type="submit" class="primary" id="chat-rename-save">
+                    保存名称</button
+                  ><button type="button" id="chat-rename-cancel">取消</button>
+                </div>
+              </form>
+            </dialog>
+          </section>
           <section id="overview" class="view">
             <div class="dashboard-top">
               <article class="panel status-card">
@@ -193,7 +362,7 @@
                   <dd id="scheduler-count">—</dd>
                 </dl>
                 <button data-go="scheduler" class="text-button">
-                  管理调度与作息 <span>→</span>
+                  管理运行调度 <span>→</span>
                 </button>
               </article>
             </div>
@@ -268,6 +437,65 @@
                 <div id="work-list" class="muted">正在读取工作账本</div>
               </article>
             </div>
+            <article id="recovery-editor" class="panel" hidden>
+              <div class="panel-heading">
+                <h3>核对执行结果</h3>
+                <button id="recovery-close" type="button" class="text-button">
+                  关闭
+                </button>
+              </div>
+              <p id="recovery-summary" class="muted"></p>
+              <p class="muted">
+                请根据供应商或工具的实际回执填写。结果仍不确定时，关闭此处并保留待核对状态。
+              </p>
+              <form id="recovery-form">
+                <label
+                  >确认结果
+                  <select id="recovery-outcome">
+                    <option value="failed">已确认失败</option>
+                    <option value="succeeded">已确认成功</option>
+                    <option value="cancelled" id="recovery-cancel-option">
+                      已确认取消
+                    </option>
+                  </select>
+                </label>
+                <label
+                  >核对依据
+                  <textarea
+                    id="recovery-detail"
+                    rows="2"
+                    maxlength="1000"
+                    required
+                    placeholder="例如供应商回执编号及确认的结果"
+                  ></textarea>
+                </label>
+                <label id="recovery-result-field" hidden
+                  ><span id="recovery-result-label">实际返回结果（JSON）</span>
+                  <textarea
+                    id="recovery-result"
+                    rows="5"
+                    spellcheck="false"
+                  ></textarea>
+                </label>
+                <label id="recovery-usage-field" hidden
+                  >实际模型用量（可选 JSON）
+                  <textarea
+                    id="recovery-usage"
+                    rows="3"
+                    spellcheck="false"
+                    placeholder='{"input_tokens": 100, "output_tokens": 20}'
+                  ></textarea>
+                  <small
+                    >未知时留空，原费用预留继续保留；已知用量按调用时的价格结算。</small
+                  >
+                </label>
+                <div class="button-row">
+                  <button id="recovery-save" type="submit" class="primary">
+                    保存核对结果
+                  </button>
+                </div>
+              </form>
+            </article>
           </section>
           <section id="scheduler" class="view" hidden>
             <div class="grid-two">
@@ -535,6 +763,895 @@
               </form>
             </article>
             <div id="inbox-list"></div>
+          </section>
+          <section id="self" class="view" hidden>
+            <article class="panel">
+              <div class="panel-heading">
+                <h3>从哪些经历看自己</h3>
+                <span id="self-scope" class="badge"></span>
+              </div>
+              <p class="muted">
+                管理总览汇集不同范围的记录。角色在每个会话中只读取该范围允许的经历、观点与活动。
+              </p>
+              <form id="self-filter" class="form-grid self-filter">
+                <div>
+                  <label for="self-mode">查看方式</label
+                  ><select id="self-mode">
+                    <option value="management">管理总览</option>
+                    <option value="audience">按受众预览</option>
+                  </select>
+                </div>
+                <div>
+                  <label for="self-audience">会话或范围</label
+                  ><input
+                    id="self-audience"
+                    list="self-audiences"
+                    value="@self"
+                    disabled
+                    maxlength="200"
+                  /><datalist id="self-audiences"></datalist>
+                </div>
+                <div>
+                  <label for="self-days">经历展示范围</label
+                  ><select id="self-days">
+                    <option value="7">最近 7 天</option>
+                    <option value="30">最近 30 天</option>
+                    <option value="90">最近 90 天</option>
+                  </select>
+                </div>
+                <div>
+                  <button class="primary" type="submit">更新近况</button>
+                </div>
+              </form>
+              <p id="self-as-of" class="muted small-copy"></p>
+              <p id="self-more" class="muted" hidden>
+                当前展示最近的部分记录，完整内容可以在记忆或活动页中查看。
+              </p>
+            </article>
+            <div class="grid-two">
+              <article class="panel self-identity-panel">
+                <p class="eyebrow">持续的自己</p>
+                <h2 id="self-name"></h2>
+                <p id="self-identity" class="plan-text"></p>
+                <dl class="memory-details">
+                  <dt>表达方式</dt>
+                  <dd id="self-style" class="plan-text"></dd>
+                  <dt>初始兴趣</dt>
+                  <dd id="self-persona-interests"></dd>
+                </dl>
+                <button data-go="persona">编辑人格</button>
+              </article>
+              <article class="panel">
+                <div class="panel-heading">
+                  <h3>此刻的状态</h3>
+                  <span id="self-phase" class="badge"></span>
+                </div>
+                <p id="self-health"></p>
+                <p id="self-wake" class="muted"></p>
+                <div class="self-counts">
+                  <div>
+                    <strong id="self-open-count">0</strong
+                    ><span>展示中的未完成活动</span>
+                  </div>
+                  <div>
+                    <strong id="self-plan-count">0</strong
+                    ><span>未结束目标</span>
+                  </div>
+                  <div>
+                    <strong id="self-experience-count">0</strong
+                    ><span>范围内的近期经历</span>
+                  </div>
+                </div>
+                <div class="button-row">
+                  <button data-go="body">管理作息与状态</button
+                  ><button data-go="overview">运行概览</button>
+                </div>
+              </article>
+            </div>
+            <article class="panel">
+              <div class="panel-heading">
+                <h3>临时近况</h3>
+                <div class="button-row">
+                  <button id="self-add-memory" class="primary">
+                    补充自我记录</button
+                  ><button id="self-manage-memories">维护自我记忆</button>
+                </div>
+              </div>
+              <p class="muted">
+                近况到期后自动退出此视图。人工补充内容会保留人工来源，具体行为仍以实际回执为依据。
+              </p>
+              <div id="self-current_state"></div>
+            </article>
+            <div class="grid-two">
+              <article class="panel">
+                <h3>逐渐形成的兴趣</h3>
+                <div id="self-interest"></div>
+              </article>
+              <article class="panel">
+                <h3>目前的看法</h3>
+                <p class="muted small-copy">
+                  观点和推断保留日期与依据，和事实陈述分开阅读。
+                </p>
+                <div id="self-perspective"></div>
+              </article>
+            </div>
+            <div class="grid-two">
+              <article class="panel">
+                <div class="panel-heading">
+                  <h3>未完成的工作</h3>
+                  <button data-go="activities">运行活动</button>
+                </div>
+                <p class="muted small-copy">
+                  目标表示打算做什么，成功观察表示工具实际返回了什么。
+                </p>
+                <div id="self-work"></div>
+              </article>
+              <article class="panel">
+                <div class="panel-heading">
+                  <h3>接下来想做的事</h3>
+                  <button data-go="plans">管理目标</button>
+                </div>
+                <p class="muted small-copy">
+                  进度是角色或管理员的记录；目标不会因时间过去而自动消失。
+                </p>
+                <div id="self-plans"></div>
+              </article>
+            </div>
+            <article class="panel">
+              <div class="panel-heading">
+                <h3>自己的经历</h3>
+                <button data-go="consolidation">查看记忆整理</button>
+              </div>
+              <div id="self-experiences"></div>
+            </article>
+            <details class="panel">
+              <summary>近期结束的活动</summary>
+              <p class="muted small-copy">
+                一轮活动结束，不代表目标中的每一步都完成；展开查看实际观察。
+              </p>
+              <div id="self-results"></div>
+            </details>
+            <details class="panel">
+              <summary>其他自我记录</summary>
+              <div id="self-fact"></div>
+            </details>
+            <details id="self-preview-panel" class="panel" hidden>
+              <summary>当前范围的自我上下文预览</summary>
+              <p class="muted small-copy">
+                这是本轮新增的近况片段；完整上下文还会加入人格、目标、相关记忆及当前会话。预览只读取资料。
+              </p>
+              <pre id="self-context-preview" class="source-text"></pre>
+            </details>
+            <details class="panel">
+              <summary>近况带入规则</summary>
+              <p class="muted small-copy">
+                近况直接读取已有记录，与普通记忆召回共用记忆条数和字符额度。保存后，新活动使用新规则。
+              </p>
+              <form id="self-settings-form">
+                <label class="check-label"
+                  ><input
+                    id="self-enabled"
+                    type="checkbox"
+                  />自动带入自我近况</label
+                >
+                <div class="form-grid">
+                  <div>
+                    <label for="self-setting-recent_days"
+                      >自动带入最近几天的经历</label
+                    ><input
+                      id="self-setting-recent_days"
+                      type="number"
+                      min="1"
+                      max="90"
+                      required
+                    />
+                  </div>
+                  <div>
+                    <label for="self-setting-max_memories"
+                      >自我记忆条数上限</label
+                    ><input
+                      id="self-setting-max_memories"
+                      type="number"
+                      min="0"
+                      max="12"
+                      required
+                    />
+                  </div>
+                  <div>
+                    <label for="self-setting-max_activities"
+                      >活动近况条数上限</label
+                    ><input
+                      id="self-setting-max_activities"
+                      type="number"
+                      min="0"
+                      max="10"
+                      required
+                    />
+                  </div>
+                  <div>
+                    <label for="self-setting-max_context_chars"
+                      >近况片段字符上限</label
+                    ><input
+                      id="self-setting-max_context_chars"
+                      type="number"
+                      min="1000"
+                      max="20000"
+                      required
+                    />
+                  </div>
+                </div>
+                <div class="button-row">
+                  <button class="primary" type="submit">保存近况规则</button
+                  ><span id="self-settings-version" class="muted"></span>
+                </div>
+              </form>
+            </details>
+          </section>
+          <section id="affect" class="view" hidden>
+            <article class="panel">
+              <div class="panel-heading">
+                <h3>此刻的感受</h3>
+                <span id="affect-enabled-status" class="badge"></span>
+              </div>
+              <p class="muted">
+                感受来自具体经历，会逐渐平复。总览汇集不同范围；选择受众后，可以看到该会话能使用的状态。
+              </p>
+              <form id="affect-filter" class="inline-form">
+                <label for="affect-audience">预览范围</label
+                ><input
+                  id="affect-audience"
+                  list="affect-scopes"
+                  placeholder="留空看总览，或填写会话 ID"
+                />
+                <datalist id="affect-scopes">
+                  <option value="@self">角色内部</option>
+                  <option value="*">公开可用部分</option>
+                </datalist>
+                <button type="submit">查看范围</button
+                ><button id="affect-reload" type="button">
+                  读取当前值并填入表单
+                </button>
+              </form>
+              <p id="affect-scope-status"></p>
+              <p id="affect-updated" class="muted small-copy"></p>
+              <p id="affect-conflict" class="error" hidden>
+                管理基准已有新的调整，请重新读取后再保存。
+              </p>
+            </article>
+            <div class="affect-grid">
+              <article class="panel body-metric">
+                <h3>心情倾向</h3>
+                <strong id="affect-valence">—</strong
+                ><meter
+                  id="affect-valence-meter"
+                  min="-100"
+                  max="100"
+                  aria-label="心情倾向"
+                ></meter>
+                <p class="muted">从低落到愉快，0 表示平常。</p>
+              </article>
+              <article class="panel body-metric">
+                <h3>紧张程度</h3>
+                <strong id="affect-tension">—</strong
+                ><meter
+                  id="affect-tension-meter"
+                  min="0"
+                  max="100"
+                  aria-label="紧张程度"
+                ></meter>
+                <p class="muted">较高时适合放缓节奏。</p>
+              </article>
+              <article class="panel body-metric">
+                <h3>好奇程度</h3>
+                <strong id="affect-curiosity">—</strong
+                ><meter
+                  id="affect-curiosity-meter"
+                  min="0"
+                  max="100"
+                  aria-label="好奇程度"
+                ></meter>
+                <p class="muted">对进一步了解事情的倾向。</p>
+              </article>
+            </div>
+            <article class="panel">
+              <h3>对当前行为的建议</h3>
+              <ul id="affect-guidance" class="affect-guidance"></ul>
+              <p class="muted small-copy">
+                这些建议影响表达和活动选择；明确请求、相处边界、权限与预算继续有效。
+              </p>
+            </article>
+            <article class="panel">
+              <div class="panel-heading">
+                <h3>记录与平复规则</h3>
+                <span id="affect-config-version" class="badge"></span>
+              </div>
+              <form id="affect-settings">
+                <label class="check-label"
+                  ><input
+                    id="affect-setting-enabled"
+                    type="checkbox"
+                  />将感受作为行为参考</label
+                >
+                <label class="check-label"
+                  ><input
+                    id="affect-setting-automatic_updates"
+                    type="checkbox"
+                  />允许根据真实经历提出感受变化</label
+                >
+                <p class="muted small-copy">
+                  不增加定时模型任务。单次变化由固定幅度控制，同一来源不重复计算；需要回复的轮次等待发送回执后生效。
+                </p>
+                <div class="form-grid">
+                  <div>
+                    <label for="affect-baseline_valence">平常的心情倾向</label
+                    ><input
+                      id="affect-baseline_valence"
+                      type="number"
+                      min="-100"
+                      max="100"
+                      step="0.1"
+                      required
+                    />
+                  </div>
+                  <div>
+                    <label for="affect-baseline_tension">平常的紧张程度</label
+                    ><input
+                      id="affect-baseline_tension"
+                      type="number"
+                      min="0"
+                      max="100"
+                      step="0.1"
+                      required
+                    />
+                  </div>
+                  <div>
+                    <label for="affect-baseline_curiosity">平常的好奇程度</label
+                    ><input
+                      id="affect-baseline_curiosity"
+                      type="number"
+                      min="0"
+                      max="100"
+                      step="0.1"
+                      required
+                    />
+                  </div>
+                  <div>
+                    <label for="affect-daily_change_limit"
+                      >每 24 小时各维度变化总量上限</label
+                    ><input
+                      id="affect-daily_change_limit"
+                      type="number"
+                      min="0"
+                      max="100"
+                      step="0.1"
+                      required
+                    />
+                  </div>
+                  <div>
+                    <label for="affect-half_life_hours"
+                      >感受减半所需小时数</label
+                    ><input
+                      id="affect-half_life_hours"
+                      type="number"
+                      min="0.25"
+                      max="48"
+                      step="0.25"
+                      required
+                    />
+                  </div>
+                  <div>
+                    <label for="affect-duration_hours"
+                      >一次感受最长影响小时数</label
+                    ><input
+                      id="affect-duration_hours"
+                      type="number"
+                      min="1"
+                      max="168"
+                      step="0.25"
+                      required
+                    />
+                  </div>
+                  <div>
+                    <label for="affect-max_context_changes"
+                      >同时参考的记录上限</label
+                    ><input
+                      id="affect-max_context_changes"
+                      type="number"
+                      min="1"
+                      max="30"
+                      required
+                    />
+                  </div>
+                </div>
+                <button type="submit" class="primary">保存感受规则</button>
+              </form>
+            </article>
+            <article class="panel">
+              <div class="panel-heading">
+                <h3>人工校准当前感受</h3>
+                <span id="affect-edit-version" class="badge"></span>
+              </div>
+              <p class="muted">
+                设定所选范围的当前基准，之后仍会向平常状态回落。说明会作为该范围内的人工记忆保存；管理总览不会自动用于聊天。
+              </p>
+              <form id="affect-adjust">
+                <div class="form-grid">
+                  <div>
+                    <label for="affect-edit-valence">目标心情倾向</label
+                    ><input
+                      id="affect-edit-valence"
+                      type="number"
+                      min="-100"
+                      max="100"
+                      step="0.1"
+                      required
+                    />
+                  </div>
+                  <div>
+                    <label for="affect-edit-tension">目标紧张程度</label
+                    ><input
+                      id="affect-edit-tension"
+                      type="number"
+                      min="0"
+                      max="100"
+                      step="0.1"
+                      required
+                    />
+                  </div>
+                  <div>
+                    <label for="affect-edit-curiosity">目标好奇程度</label
+                    ><input
+                      id="affect-edit-curiosity"
+                      type="number"
+                      min="0"
+                      max="100"
+                      step="0.1"
+                      required
+                    />
+                  </div>
+                  <div>
+                    <label for="affect-edit-scope"
+                      >适用范围（多个用逗号分隔）</label
+                    ><input id="affect-edit-scope" value="@self" required />
+                    <p class="muted small-copy">
+                      @self 为角色内部，* 为所有会话，也可填具体会话 ID。
+                    </p>
+                  </div>
+                </div>
+                <label for="affect-edit-reason"
+                  >感受说明（会成为范围内的记忆）</label
+                ><textarea
+                  id="affect-edit-reason"
+                  maxlength="1000"
+                  required
+                ></textarea>
+                <button type="submit" class="primary">记录感受校准</button>
+              </form>
+            </article>
+            <article class="panel">
+              <h3>最近的感受与依据</h3>
+              <div id="affect-history"></div>
+            </article>
+            <dialog id="affect-evidence-dialog">
+              <div class="panel-heading">
+                <h3>感受依据</h3>
+                <button id="affect-evidence-close" type="button">关闭</button>
+              </div>
+              <div id="affect-evidence-content"></div>
+            </dialog>
+          </section>
+          <section id="body" class="view" hidden>
+            <article class="panel">
+              <div class="panel-heading">
+                <h3>一天的节奏</h3>
+                <span id="body-state-status" class="badge"></span>
+              </div>
+              <p id="body-local-time"></p>
+              <p class="muted">
+                精力和社交负荷是角色的行为参数，按时间和执行记录变化；运行故障与睡眠状态单独显示。
+              </p>
+              <div class="button-row">
+                <span id="body-tracking" class="badge"></span
+                ><span id="body-clock-status" class="badge"></span
+                ><button id="body-wake-button">唤醒</button
+                ><button data-go="overview">手动安排睡眠 / 运行管理</button>
+              </div>
+              <p id="body-updated" class="muted small-copy"></p>
+              <p id="body-clock-warning" class="error" hidden>
+                系统时间早于已保存的状态时钟；当前数值不倒退或重复累计。
+              </p>
+            </article>
+            <div class="grid-two">
+              <article class="panel body-metric">
+                <h3>精力</h3>
+                <strong id="body-energy">—</strong
+                ><meter
+                  id="body-energy-meter"
+                  min="0"
+                  max="100"
+                  aria-label="精力"
+                ></meter>
+                <p id="body-energy-hint" class="muted"></p>
+              </article>
+              <article class="panel body-metric">
+                <h3>社交负荷</h3>
+                <strong id="body-social">—</strong
+                ><meter
+                  id="body-social-meter"
+                  min="0"
+                  max="100"
+                  aria-label="社交负荷"
+                ></meter>
+                <p id="body-social-hint" class="muted"></p>
+              </article>
+            </div>
+            <article class="panel">
+              <div class="panel-heading">
+                <h3>接下来的安排</h3>
+                <button id="body-reload">重新读取并填入表单</button>
+              </div>
+              <dl class="memory-details">
+                <dt>下次检查</dt>
+                <dd id="body-next"></dd>
+                <dt>原因</dt>
+                <dd id="body-next-reason"></dd>
+                <dt>最近事件</dt>
+                <dd id="body-last-reason"></dd>
+              </dl>
+              <p id="body-window" class="plan-text"></p>
+              <p id="body-saved-plan" class="muted"></p>
+              <p id="body-override-status" class="muted"></p>
+              <form id="body-awake-form" class="inline-form">
+                <label for="body-override-minutes">临时清醒分钟数</label
+                ><input
+                  id="body-override-minutes"
+                  type="number"
+                  value="60"
+                  min="0"
+                  max="1440"
+                  required
+                /><button id="body-keep-awake" type="submit">
+                  临时保持清醒
+                </button>
+              </form>
+              <p class="muted small-copy">
+                0
+                表示撤销临时安排。唤醒后会保留最短清醒时间；运维暂停需要单独解除。
+              </p>
+            </article>
+            <article class="panel">
+              <div class="panel-heading">
+                <h3>作息与状态规则</h3>
+                <span id="body-config-revision" class="badge"></span>
+              </div>
+              <form id="body-settings-form">
+                <label class="check-label"
+                  ><input
+                    id="body-circadian_enabled"
+                    type="checkbox"
+                  />自动按作息休息</label
+                >
+                <p class="muted small-copy">
+                  到点先收尾，真实执行中或结果待核对的工作会阻止入睡。睡眠期间只收件，不调用模型。
+                </p>
+                <div class="form-grid">
+                  <div>
+                    <label for="body-timezone">时区</label
+                    ><input
+                      id="body-timezone"
+                      list="body-timezones"
+                      required
+                      maxlength="100"
+                    /><datalist id="body-timezones">
+                      <option>Asia/Shanghai</option>
+                      <option>UTC</option>
+                      <option>Asia/Tokyo</option>
+                      <option>Europe/Berlin</option>
+                      <option>America/New_York</option>
+                    </datalist>
+                  </div>
+                  <div>
+                    <label for="body-sleep_time">入睡参考时刻</label
+                    ><input id="body-sleep_time" type="time" required />
+                  </div>
+                  <div>
+                    <label for="body-wake_time">最早起床时刻</label
+                    ><input id="body-wake_time" type="time" required />
+                  </div>
+                  <div>
+                    <label for="body-wake_window_minutes"
+                      >允许延后起床（分钟）</label
+                    ><input
+                      id="body-wake_window_minutes"
+                      type="number"
+                      min="0"
+                      max="120"
+                      required
+                    />
+                  </div>
+                  <div>
+                    <label for="body-chat_quiet_seconds"
+                      >聊天安静窗口（秒）</label
+                    ><input
+                      id="body-chat_quiet_seconds"
+                      type="number"
+                      min="0"
+                      max="3600"
+                      required
+                    />
+                  </div>
+                  <div>
+                    <label for="body-maximum_delay_minutes"
+                      >睡前最多等待新聊天（分钟）</label
+                    ><input
+                      id="body-maximum_delay_minutes"
+                      type="number"
+                      min="0"
+                      max="240"
+                      required
+                    />
+                  </div>
+                </div>
+                <details>
+                  <summary>收尾与清醒间隔</summary>
+                  <div class="form-grid">
+                    <div>
+                      <label for="body-minimum_sleep_minutes"
+                        >最短自动睡眠（分钟）</label
+                      ><input
+                        id="body-minimum_sleep_minutes"
+                        type="number"
+                        min="1"
+                        max="180"
+                        required
+                      />
+                    </div>
+                    <div>
+                      <label for="body-minimum_awake_minutes"
+                        >醒来至少保持清醒（分钟）</label
+                      ><input
+                        id="body-minimum_awake_minutes"
+                        type="number"
+                        min="1"
+                        max="720"
+                        required
+                      />
+                    </div>
+                  </div>
+                  <p class="muted small-copy">
+                    准确闹钟使用手动睡眠入口；已保存的绝对唤醒时刻不会因重启或改配置重新抽取。日常作息遇到不存在的本地时刻会顺延，重复起床时刻选择较晚一轮。
+                  </p>
+                </details>
+                <details>
+                  <summary>疲劳时自动小睡</summary>
+                  <label class="check-label"
+                    ><input
+                      id="body-fatigue_sleep_enabled"
+                      type="checkbox"
+                    />允许低精力时安排小睡</label
+                  >
+                  <div class="form-grid">
+                    <div>
+                      <label for="body-fatigue_threshold">小睡精力阈值</label
+                      ><input
+                        id="body-fatigue_threshold"
+                        type="number"
+                        min="0"
+                        max="80"
+                        step="0.1"
+                        required
+                      />
+                    </div>
+                    <div>
+                      <label for="body-nap_minutes">小睡时长（分钟）</label
+                      ><input
+                        id="body-nap_minutes"
+                        type="number"
+                        min="5"
+                        max="180"
+                        required
+                      />
+                    </div>
+                    <div>
+                      <label for="body-nap_daily_limit"
+                        >每 UTC 日最多小睡次数</label
+                      ><input
+                        id="body-nap_daily_limit"
+                        type="number"
+                        min="0"
+                        max="6"
+                        required
+                      />
+                    </div>
+                    <div>
+                      <label for="body-nap_cooldown_minutes"
+                        >醒来后的小睡间隔（分钟）</label
+                      ><input
+                        id="body-nap_cooldown_minutes"
+                        type="number"
+                        min="15"
+                        max="1440"
+                        required
+                      />
+                    </div>
+                  </div>
+                </details>
+                <details>
+                  <summary>状态变化与自主活动频率</summary>
+                  <label class="check-label"
+                    ><input
+                      id="body-enabled"
+                      type="checkbox"
+                    />记录日常状态</label
+                  >
+                  <div class="form-grid">
+                    <div>
+                      <label for="body-awake_energy_per_hour"
+                        >清醒每小时精力消耗</label
+                      ><input
+                        id="body-awake_energy_per_hour"
+                        type="number"
+                        min="0"
+                        max="30"
+                        step="0.1"
+                        required
+                      />
+                    </div>
+                    <div>
+                      <label for="body-sleep_recovery_per_hour"
+                        >睡眠每小时精力恢复</label
+                      ><input
+                        id="body-sleep_recovery_per_hour"
+                        type="number"
+                        min="0"
+                        max="100"
+                        step="0.1"
+                        required
+                      />
+                    </div>
+                    <div>
+                      <label for="body-model_energy_per_minute"
+                        >每分钟模型执行额外消耗</label
+                      ><input
+                        id="body-model_energy_per_minute"
+                        type="number"
+                        min="0"
+                        max="10"
+                        step="0.01"
+                        required
+                      />
+                    </div>
+                    <div>
+                      <label for="body-tool_energy_cost"
+                        >每次工具执行额外消耗</label
+                      ><input
+                        id="body-tool_energy_cost"
+                        type="number"
+                        min="0"
+                        max="10"
+                        step="0.01"
+                        required
+                      />
+                    </div>
+                    <div>
+                      <label for="body-input_social_cost"
+                        >每条新输入的社交负荷</label
+                      ><input
+                        id="body-input_social_cost"
+                        type="number"
+                        min="0"
+                        max="20"
+                        step="0.01"
+                        required
+                      />
+                    </div>
+                    <div>
+                      <label for="body-social_recovery_per_hour"
+                        >每小时社交负荷恢复</label
+                      ><input
+                        id="body-social_recovery_per_hour"
+                        type="number"
+                        min="0"
+                        max="100"
+                        step="0.1"
+                        required
+                      />
+                    </div>
+                    <div>
+                      <label for="body-idle_energy_threshold"
+                        >放慢自主活动的精力阈值</label
+                      ><input
+                        id="body-idle_energy_threshold"
+                        type="number"
+                        min="0"
+                        max="100"
+                        step="0.1"
+                        required
+                      />
+                    </div>
+                    <div>
+                      <label for="body-idle_social_threshold"
+                        >放慢自主活动的社交负荷阈值</label
+                      ><input
+                        id="body-idle_social_threshold"
+                        type="number"
+                        min="0"
+                        max="100"
+                        step="0.1"
+                        required
+                      />
+                    </div>
+                    <div>
+                      <label for="body-idle_slowdown_factor"
+                        >自主活动间隔倍率</label
+                      ><input
+                        id="body-idle_slowdown_factor"
+                        type="number"
+                        min="1"
+                        max="10"
+                        step="0.1"
+                        required
+                      />
+                    </div>
+                  </div>
+                  <p class="muted small-copy">
+                    一次输入或执行记录只累计一次。状态影响建议与自主活动间隔，权限、根活动额度和费用上限保持独立。
+                  </p>
+                </details>
+                <div class="button-row">
+                  <button class="primary" type="submit">
+                    保存作息与状态规则
+                  </button>
+                </div>
+              </form>
+            </article>
+            <article class="panel">
+              <div class="panel-heading">
+                <h3>人工校准当前状态</h3>
+                <span id="body-edit-revision" class="badge"></span>
+              </div>
+              <p class="muted">
+                按当前角色设定校准数值。调整依据只供管理追溯，不作为模型的事实材料。
+              </p>
+              <p id="body-state-conflict" class="error" hidden>
+                状态已被其他管理操作调整，请先重新读取，再确认要保存的数值。
+              </p>
+              <form id="body-adjust-form">
+                <div class="form-grid">
+                  <div>
+                    <label for="body-edit-energy">目标精力</label
+                    ><input
+                      id="body-edit-energy"
+                      type="number"
+                      min="0"
+                      max="100"
+                      step="0.1"
+                      required
+                    />
+                  </div>
+                  <div>
+                    <label for="body-edit-social">目标社交负荷</label
+                    ><input
+                      id="body-edit-social"
+                      type="number"
+                      min="0"
+                      max="100"
+                      step="0.1"
+                      required
+                    />
+                  </div>
+                </div>
+                <label for="body-adjust-reason">调整依据</label
+                ><input id="body-adjust-reason" required maxlength="500" />
+                <div class="button-row">
+                  <button class="primary" type="submit">记录人工调整</button>
+                </div>
+              </form>
+            </article>
+            <details class="panel">
+              <summary>最近的状态变化记录</summary>
+              <div id="body-history"></div>
+            </details>
           </section>
           <section id="persona" class="view" hidden>
             <article class="panel">
@@ -863,6 +1980,134 @@
               </form>
             </article>
           </section>
+          <section id="reviews" class="view" hidden>
+            <article class="panel">
+              <div class="panel-heading">
+                <h3>核对记忆的变化</h3>
+                <span id="review-count" class="badge"></span>
+              </div>
+              <p class="muted">
+                比较结果是建议。待核对的候选不会直接成为当前记忆；有分歧时，普通旧事实在对应受众中暂缓召回，尚未确认解除的边界继续保留。
+              </p>
+              <form id="review-filter" class="inline-form">
+                <label for="review-status">查看记录</label
+                ><select id="review-status">
+                  <option value="pending">待核对</option>
+                  <option value="all">全部记录</option></select
+                ><button type="submit">重新读取列表</button
+                ><button type="button" data-go="consolidation">
+                  整理与比较规则
+                </button>
+              </form>
+            </article>
+            <div id="review-list"></div>
+            <div class="button-row">
+              <button id="review-prev">上一页</button
+              ><span id="review-page" class="muted"></span
+              ><button id="review-next">下一页</button>
+            </div>
+            <article id="review-detail" class="panel" hidden>
+              <div class="panel-heading">
+                <h3>对照与处理</h3>
+                <span id="review-detail-status" class="badge"></span
+                ><button id="review-detail-refresh">重新读取并重置表单</button>
+              </div>
+              <p id="review-explanation"></p>
+              <p id="review-resolution-note" class="muted"></p>
+              <p id="review-changed" class="error" hidden>
+                依据已有变化，请重新读取当前版本。失效候选不能直接恢复，可以保留旧记录关闭这次核对。
+              </p>
+              <div class="review-pair">
+                <div>
+                  <h4>旧记录</h4>
+                  <div id="review-existing"></div>
+                </div>
+                <div>
+                  <h4>候选记录</h4>
+                  <div id="review-candidate"></div>
+                </div>
+              </div>
+              <button id="review-reopen" hidden>重新核对这次自动去重</button>
+              <form id="review-resolution">
+                <label for="review-decision">处理方式</label
+                ><select id="review-decision">
+                  <option value="keep_existing">保留旧记录，关闭候选</option>
+                  <option value="replace">采用候选，替换旧记录</option>
+                  <option value="merge">人工核实后合并</option>
+                </select>
+                <p class="muted small-copy">
+                  采用候选会让旧记录退出当前召回，新记录沿用受限范围。合并不会扩大共享范围，且保留双方最早的有效期。
+                </p>
+                <div id="review-merged-field" hidden>
+                  <label for="review-merged">核实后的完整记忆</label
+                  ><textarea
+                    id="review-merged"
+                    rows="4"
+                    maxlength="8000"
+                    placeholder="写清楚适用时间、条件或变化，只保留有依据的内容。"
+                  ></textarea>
+                </div>
+                <label for="review-resolution-reason"
+                  >处理依据（仅供管理追溯）</label
+                ><textarea
+                  id="review-resolution-reason"
+                  rows="2"
+                  maxlength="1000"
+                  required
+                ></textarea>
+                <button class="primary" type="submit">保存核对结果</button>
+              </form>
+              <div id="review-result"></div>
+            </article>
+            <details class="panel">
+              <summary>手动核对已有记录</summary>
+              <p class="muted">
+                选择两条属于同一人物集合的有效记录，先查看原文，再发起核对。不同类别可替换，但不能直接合并。下拉建议列出最近
+                200 条，也可从记忆页面复制编号。
+              </p>
+              <form id="review-manual">
+                <div class="form-grid">
+                  <div>
+                    <label for="review-manual-existing">旧记录编号</label
+                    ><input
+                      id="review-manual-existing"
+                      list="review-memory-options"
+                      maxlength="100"
+                      required
+                    />
+                  </div>
+                  <div>
+                    <label for="review-manual-candidate">候选记录编号</label
+                    ><input
+                      id="review-manual-candidate"
+                      list="review-memory-options"
+                      maxlength="100"
+                      required
+                    />
+                  </div>
+                </div>
+                <datalist id="review-memory-options"></datalist>
+                <label for="review-manual-relation">需要核对的关系</label
+                ><select id="review-manual-relation">
+                  <option value="conflict">存在分歧</option>
+                  <option value="update">可能是新的变化</option>
+                  <option value="equivalent">可能是同义记录</option>
+                </select>
+                <label for="review-manual-reason">发起理由</label
+                ><textarea
+                  id="review-manual-reason"
+                  rows="2"
+                  maxlength="1000"
+                  required
+                ></textarea
+                ><button type="submit">预览两条记录</button>
+              </form>
+              <div id="review-manual-preview"></div>
+              <button id="review-manual-create" class="primary" hidden>
+                确认发起核对
+              </button>
+            </details>
+          </section>
           <section id="memory" class="view" hidden>
             <article class="panel">
               <div class="panel-heading">
@@ -1040,6 +2285,23 @@
               <div id="memory-preview-result" class="preview-result"></div>
             </article>
             <details class="panel">
+              <summary>内置记忆回放</summary>
+              <p class="muted">
+                用独立临时实例检查召回和已标注的整理输出，不读取当前聊天资料，也不调用真实模型。通过这些场景不代表真实模型提炼质量已通过验收。
+              </p>
+              <div class="button-row">
+                <button id="memory-replay-run" class="primary">
+                  运行内置回放</button
+                ><button id="memory-replay-download" hidden>
+                  下载 JSON 报告
+                </button>
+              </div>
+              <p id="memory-replay-status" class="muted">
+                尚未运行。也可用命令行 memory-replay 导入自己的回放场景。
+              </p>
+              <div id="memory-replay-result"></div>
+            </details>
+            <details class="panel">
               <summary>近期容量与强化规则</summary>
               <p class="muted small-copy">
                 recent_capacity / recent_per_scope 限制普通 FIFO
@@ -1072,6 +2334,262 @@
                 ><button id="memory-forget-cancel">取消</button>
               </div>
             </dialog>
+          </section>
+          <section id="consolidation" class="view" hidden>
+            <article class="panel">
+              <div class="panel-heading">
+                <h3>把新经历留下来</h3>
+                <span id="consolidation-status" class="badge"></span>
+              </div>
+              <p class="muted">
+                在清醒时，按会话整理已审阅的来信和已完成的工具观察。每批可以留下少量记忆，也可以不保留内容。
+              </p>
+              <p id="consolidation-count"></p>
+              <p id="consolidation-next" class="muted"></p>
+              <div class="button-row">
+                <button data-go="memory">查看记忆与画像</button
+                ><button data-go="usage">查看用量与额度</button>
+              </div>
+            </article>
+            <div class="grid-two">
+              <article class="panel">
+                <div class="panel-heading">
+                  <h3>整理规则</h3>
+                  <span id="consolidation-revision" class="badge"></span>
+                </div>
+                <form id="consolidation-form">
+                  <details>
+                    <summary>已有记忆的比较与核对</summary>
+                    <label class="check-label"
+                      ><input
+                        id="consolidation-compare-existing"
+                        type="checkbox"
+                      />在新批次中比较已有记忆</label
+                    >
+                    <label class="check-label"
+                      ><input
+                        id="consolidation-auto-deduplicate"
+                        type="checkbox"
+                      />同义判断且范围、时效等条件一致时自动去重</label
+                    >
+                    <p class="muted small-copy">
+                      复用本批整理请求，不单独增加模型轮次。比较材料只约束范围，不增加新事实的证据或缩短其有效期。矛盾、更新及不满足自动条件的同义候选进入核对。
+                    </p>
+                    <div class="form-grid">
+                      <div>
+                        <label for="consolidation-comparison_max_items"
+                          >最多比较几条旧记忆</label
+                        ><input
+                          id="consolidation-comparison_max_items"
+                          type="number"
+                          min="0"
+                          max="30"
+                          required
+                        />
+                      </div>
+                      <div>
+                        <label for="consolidation-comparison_max_chars"
+                          >旧记忆字符上限</label
+                        ><input
+                          id="consolidation-comparison_max_chars"
+                          type="number"
+                          min="0"
+                          max="20000"
+                          required
+                        />
+                      </div>
+                    </div>
+                    <button data-go="reviews" type="button">
+                      查看记忆核对
+                    </button>
+                  </details>
+                  <label class="check-label"
+                    ><input
+                      id="consolidation-enabled"
+                      type="checkbox"
+                    />开启自动整理</label
+                  >
+                  <p class="muted small-copy">
+                    自动整理有独立开关，也可以在右侧手动安排一批。模型调用计入维护额度和总额度；睡眠、运维暂停时不处理。
+                  </p>
+                  <label for="consolidation-role">使用的模型用途</label
+                  ><input
+                    id="consolidation-role"
+                    required
+                    maxlength="80"
+                    placeholder="planner"
+                  />
+                  <div class="form-grid">
+                    <div>
+                      <label for="consolidation-minimum_sources"
+                        >积累几条后整理</label
+                      ><input
+                        id="consolidation-minimum_sources"
+                        type="number"
+                        min="1"
+                        max="50"
+                        required
+                      />
+                    </div>
+                    <div>
+                      <label for="consolidation-quiet_seconds"
+                        >安静等待（秒）</label
+                      ><input
+                        id="consolidation-quiet_seconds"
+                        type="number"
+                        min="0"
+                        max="3600"
+                        required
+                      />
+                    </div>
+                    <div>
+                      <label for="consolidation-maximum_wait_seconds"
+                        >最长等待（秒）</label
+                      ><input
+                        id="consolidation-maximum_wait_seconds"
+                        type="number"
+                        min="1"
+                        max="86400"
+                        required
+                      />
+                    </div>
+                    <div>
+                      <label for="consolidation-max_jobs_per_day"
+                        >每天最多几批</label
+                      ><input
+                        id="consolidation-max_jobs_per_day"
+                        type="number"
+                        min="1"
+                        max="100"
+                        required
+                      />
+                    </div>
+                  </div>
+                  <details>
+                    <summary>批次限制与有效期</summary>
+                    <div class="form-grid">
+                      <div>
+                        <label for="consolidation-max_batch_sources"
+                          >每批来源上限</label
+                        ><input
+                          id="consolidation-max_batch_sources"
+                          type="number"
+                          min="1"
+                          max="50"
+                          required
+                        />
+                      </div>
+                      <div>
+                        <label for="consolidation-max_input_chars"
+                          >每批资料字符上限</label
+                        ><input
+                          id="consolidation-max_input_chars"
+                          type="number"
+                          min="2000"
+                          max="60000"
+                          required
+                        />
+                      </div>
+                      <div>
+                        <label for="consolidation-max_records"
+                          >每批记忆上限</label
+                        ><input
+                          id="consolidation-max_records"
+                          type="number"
+                          min="1"
+                          max="20"
+                          required
+                        />
+                      </div>
+                      <div>
+                        <label for="consolidation-max_output_tokens"
+                          >输出 Token 上限</label
+                        ><input
+                          id="consolidation-max_output_tokens"
+                          type="number"
+                          min="256"
+                          max="8192"
+                          required
+                        />
+                      </div>
+                      <div>
+                        <label for="consolidation-lookback_days"
+                          >扫描最近几天</label
+                        ><input
+                          id="consolidation-lookback_days"
+                          type="number"
+                          min="1"
+                          max="90"
+                          required
+                        />
+                      </div>
+                      <div>
+                        <label for="consolidation-max_job_runs"
+                          >每批整理机会</label
+                        ><input
+                          id="consolidation-max_job_runs"
+                          type="number"
+                          min="1"
+                          max="6"
+                          required
+                        />
+                      </div>
+                      <div>
+                        <label for="consolidation-temporary_max_hours"
+                          >临时近况最长时效（小时）</label
+                        ><input
+                          id="consolidation-temporary_max_hours"
+                          type="number"
+                          min="1"
+                          max="8760"
+                          required
+                        />
+                      </div>
+                    </div>
+                  </details>
+                  <div class="button-row">
+                    <button class="primary" type="submit">保存整理规则</button
+                    ><button type="button" data-go="models">
+                      配置模型与预算
+                    </button>
+                  </div>
+                </form>
+              </article>
+              <article class="panel">
+                <h3>手动整理一批</h3>
+                <p class="muted">
+                  选择内部会话，或填写已有会话编号。手动操作沿用同样的来源规则与额度；失败批次需要在下方查看原因后继续。
+                </p>
+                <form id="consolidation-manual">
+                  <label for="consolidation-audience">要整理的会话</label
+                  ><input
+                    id="consolidation-audience"
+                    list="consolidation-audiences"
+                    required
+                    maxlength="200"
+                    placeholder="选择会话或输入会话编号"
+                  /><datalist id="consolidation-audiences"></datalist>
+                  <div class="button-row">
+                    <button
+                      id="consolidation-submit"
+                      class="primary"
+                      type="submit"
+                    >
+                      检查并安排整理
+                    </button>
+                  </div>
+                </form>
+                <h3>待处理资料</h3>
+                <div id="consolidation-pending"></div>
+              </article>
+            </div>
+            <article class="panel">
+              <div class="panel-heading">
+                <h3>最近整理记录</h3>
+                <span class="muted small-copy">最多 50 批 · 每 5 秒更新</span>
+              </div>
+              <div id="consolidation-jobs"></div>
+            </article>
           </section>
           <section id="models" class="view" hidden>
             <article class="panel">
@@ -1128,5 +2646,31 @@
         </div>
       </main>
     </div>
+    <dialog id="memory-source-dialog">
+      <div class="panel-heading">
+        <h3>原始来源</h3>
+        <button id="memory-source-close">关闭来源</button>
+      </div>
+      <p id="memory-source-status" class="muted"></p>
+      <p id="memory-source-id" class="small-copy"></p>
+      <pre id="memory-source-text" class="source-text"></pre>
+      <details id="memory-source-details">
+        <summary>完整来源与审阅信息</summary>
+        <pre id="memory-source-meta" class="source-text"></pre>
+      </details>
+      <p class="muted small-copy">
+        查看来源不会强化记忆。来源说明材料出自哪里，不代表内容已经核实。
+      </p>
+    </dialog>
+    <dialog id="consolidation-output-dialog">
+      <div class="panel-heading">
+        <h3>本批整理结果</h3>
+        <button id="consolidation-output-close">关闭结果</button>
+      </div>
+      <p class="muted small-copy">
+        显示记录当前状态；后续编辑或遗忘会反映在这里。
+      </p>
+      <div id="consolidation-output-body"></div>
+    </dialog>
   </body>
 </html>

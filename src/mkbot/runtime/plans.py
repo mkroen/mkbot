@@ -183,6 +183,7 @@ class PlanService:
             for row in rows:
                 try:
                     self.k.memory.inherit_context_in(tx, row["id"], activity_id)
+                    self.k.memory.select_activity_scope_in(tx, row["id"], activity_id)
                 except ContextInvalidated:
                     continue
                 result.append(dict(row))

@@ -64,7 +64,15 @@ class Lifecycle:
         return self.state()
 
     def request_sleep_in(
-        self, tx: sqlite3.Connection, request: SleepRequest, *, fraction: float | None = None
+        self,
+        tx: sqlite3.Connection,
+        request: SleepRequest,
+        *,
+        fraction: float | None = None,
+        origin: str = "requested",
+        timezone: str = "UTC",
+        minimum_seconds: int = 0,
+        cycle_key: str | None = None,
     ) -> None:
         """作息变更和调用方的终止决定使用同一事务，重启不重复应用旧决定。"""
         now = self.clock.now()
@@ -75,7 +83,13 @@ class Lifecycle:
             raise ValueError("唤醒窗口选择值须在 0 到 1 之间")
         duration = request.latest_wake_at - request.earliest_wake_at
         wake_at = request.earliest_wake_at + timedelta(seconds=duration.total_seconds() * fraction)
-        plan = request.model_dump(mode="json") | {"selected_wake_at": timestamp(wake_at)}
+        plan = request.model_dump(mode="json") | {
+            "selected_wake_at": timestamp(wake_at),
+            "origin": origin,
+            "timezone": timezone,
+            "minimum_seconds": minimum_seconds,
+            "cycle_key": cycle_key,
+        }
         state = tx.execute("SELECT * FROM characters WHERE id='main'").fetchone()
         if state["paused"] or state["phase"] != Phase.AWAKE:
             raise Conflict("仅清醒且未暂停时可以提出新的睡眠计划")
@@ -100,7 +114,9 @@ class Lifecycle:
         if occupied:
             return False
         now = timestamp(self.clock.now())
-        if state["wake_at"] <= now:
+        plan = json.loads(state["sleep_plan"])
+        remaining = (datetime.fromisoformat(state["wake_at"]) - self.clock.now()).total_seconds()
+        if remaining + 1 < plan.get("minimum_seconds", 0) or state["wake_at"] <= now:
             tx.execute(
                 "UPDATE characters SET phase='awake',sleep_plan=NULL,wake_at=NULL,"
                 "version=version+1,updated_at=? WHERE id='main'",
@@ -108,7 +124,6 @@ class Lifecycle:
             )
             audit(tx, "sleep.window_missed", "main", {}, now)
             return False
-        plan = json.loads(state["sleep_plan"])
         plan["sleep_started_at"] = now
         tx.execute(
             "UPDATE characters SET phase='sleeping',sleep_plan=?,version=version+1,"

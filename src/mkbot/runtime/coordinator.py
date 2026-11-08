@@ -7,7 +7,13 @@ import json
 from datetime import datetime, timedelta
 from typing import TYPE_CHECKING
 
-from mkbot.domain.errors import AdmissionDenied, Conflict, ContextInvalidated, NotFound
+from mkbot.domain.errors import (
+    AdmissionDenied,
+    Conflict,
+    ContextInvalidated,
+    NotFound,
+    StaleActivityContext,
+)
 from mkbot.domain.models import ActivityRequest, ReviewDecision, SleepRequest
 from mkbot.runtime.clock import timestamp
 from mkbot.runtime.lifecycle import audit
@@ -158,21 +164,23 @@ class Coordinator:
         if self.k.activities.get(activity_id)["conversation_id"]:
             raise Conflict("作息由角色自己的活动决定，不能在他人的聊天里改写")
 
-    def _candidates(self) -> list[dict]:
+    def _candidates(self, *, runnable_only: bool = False) -> list[dict]:
         """仅用元数据排序；不同人的私聊原文不会进入统一调度 Prompt。"""
         settings, now = self.settings(), self.clock.now()
         rows = self.db.rows(
             "SELECT e.conversation_id,min(e.received_at) AS oldest,max(e.received_at) AS "
             "newest,"
             "max(e.kind='private') AS private,max(json_extract(e.payload,'$.directed')) "
-            "AS directed,"
+            "AS directed,max(c.id IS NOT NULL) AS internal,"
             "max(i.status='deferred') AS deferred,count(*) AS count,"
             "json_group_array(DISTINCT json_object('source',e.source,'sender',e.sender_id)) AS "
             "participants FROM events e "
             "JOIN inbox i ON i.event_id=e.id LEFT JOIN inbox_leases l ON l.event_id=e.id "
+            "LEFT JOIN chat_conversations c ON c.id=e.conversation_id "
             "WHERE l.event_id IS NULL AND (i.status='pending' OR "
-            "(i.status='deferred' AND i.revisit_at<=?)) GROUP BY e.conversation_id",
-            (timestamp(now),),
+            "(i.status='deferred' AND i.revisit_at<=?)) AND (? OR c.id IS NOT NULL) "
+            "GROUP BY e.conversation_id",
+            (timestamp(now), not runnable_only or (settings.enabled and settings.chat_enabled)),
         )
         for row in rows:
             oldest, newest = (
@@ -191,7 +199,9 @@ class Coordinator:
                 "ON a.id=j.activity_id WHERE j.lane='chat' AND a.conversation_id=?",
                 (row["conversation_id"],),
             )[0]["latest"]
-            if previous:
+            if row["internal"]:
+                ready = newest
+            elif previous:
                 ready = max(
                     ready,
                     datetime.fromisoformat(previous)
@@ -214,6 +224,9 @@ class Coordinator:
         now = timestamp(self.clock.now())
         with self.db.transaction() as tx:
             self.k.lifecycle.check_admission(tx)
+            internal = tx.execute(
+                "SELECT 1 FROM chat_conversations WHERE id=?", (conversation_id,)
+            ).fetchone()
             ids = [
                 row[0]
                 for row in tx.execute(
@@ -222,7 +235,7 @@ class Coordinator:
                     "AND l.event_id IS NULL AND (i.status='pending' OR "
                     "(i.status='deferred' AND i.revisit_at<=?)) "
                     "ORDER BY e.received_at,e.rowid LIMIT ?",
-                    (conversation_id, now, self.settings().max_batch_events),
+                    (conversation_id, now, 1 if internal else self.settings().max_batch_events),
                 )
             ]
             if not ids:
@@ -234,8 +247,16 @@ class Coordinator:
                     origin="user",
                     conversation_id=conversation_id,
                     trigger_event_ids=ids,
-                    goal="查看本次分配的留言，结合当前会话、人物记忆与关系边界、时效与后续取消情况，"
-                    "选择回复、不回复、暂缓或过期。无需逐句回应；用 life__review 保存明确决定。",
+                    goal=(
+                        "处理本次内部聊天请求，结合已送达的历史回复、人物资料和附件保持连续对话。"
+                        "图片只依据本轮实际提供的图像判断；非图像附件按可读取内容和元信息区分。"
+                        "需要回复时完成请求并回复，也可使用 life__review 保存明确决定。"
+                    )
+                    if internal
+                    else (
+                        "查看本次分配的留言，结合当前会话、人物记忆与关系边界、时效与后续取消情况，"
+                        "选择回复、不回复、暂缓或过期。无需逐句回应；用 life__review 保存明确决定。"
+                    ),
                 ),
             )
             tx.executemany(
@@ -258,8 +279,9 @@ class Coordinator:
                 "UPDATE inbox SET status='reviewed',decision='expired',reason='超过收件保留时效',"
                 "reviewed_at=? WHERE status IN ('pending','deferred') AND event_id IN "
                 "(SELECT e.id FROM events e LEFT JOIN inbox_leases l ON l.event_id=e.id "
-                "WHERE e.received_at<? AND l.event_id IS NULL)",
-                (now, cutoff),
+                "WHERE e.received_at<? AND l.event_id IS NULL AND (? OR EXISTS "
+                "(SELECT 1 FROM chat_conversations c WHERE c.id=e.conversation_id)))",
+                (now, cutoff, self.settings().enabled and self.settings().chat_enabled),
             ).rowcount
             if expired:
                 audit(tx, "scheduler.messages_expired", "main", {"count": expired}, now)
@@ -285,8 +307,14 @@ class Coordinator:
             "LEFT JOIN inbox_leases l ON l.event_id=e.id "
             "LEFT JOIN scheduler_jobs j ON j.activity_id=l.activity_id WHERE e.rowid<=? "
             "AND (i.status='pending' OR (i.status='deferred' AND i.revisit_at<=?)) "
-            "AND (j.status IS NULL OR j.status NOT IN ('held','done')) LIMIT 1",
-            (cutoff, timestamp(self.clock.now())),
+            "AND (j.status IS NULL OR j.status NOT IN ('held','done')) "
+            "AND (? OR EXISTS (SELECT 1 FROM chat_conversations c "
+            "WHERE c.id=e.conversation_id)) LIMIT 1",
+            (
+                cutoff,
+                timestamp(self.clock.now()),
+                self.settings().enabled and self.settings().chat_enabled,
+            ),
         )
         if not pending:
             self.k.lifecycle.finish_waking()
@@ -341,6 +369,7 @@ class Coordinator:
                             reason=choice.reason,
                             revisit_at=choice.revisit_at,
                         ),
+                        activity_id=activity_id,
                     )
                     tx.execute("DELETE FROM inbox_leases WHERE activity_id=?", (activity_id,))
             if decision and decision["kind"] == "wait":
@@ -384,7 +413,9 @@ class Coordinator:
         self._finish_waking()
 
     def _reconcile(self) -> None:
+        self.k.consolidation.reconcile()
         self.k.relationships.reconcile()
+        self.k.affect.reconcile()
         self.k.plans.reconcile()
         for row in self.db.rows(
             "SELECT j.*,a.status AS activity_status FROM scheduler_jobs j "
@@ -424,7 +455,8 @@ class Coordinator:
         settings = self.settings()
         waking = self.k.lifecycle.state()["phase"] == "waking"
         rows = self.db.rows(
-            "SELECT j.*,a.due_at,a.priority FROM scheduler_jobs j "
+            "SELECT j.*,a.due_at,a.priority,EXISTS(SELECT 1 FROM chat_conversations c "
+            "WHERE c.id=a.conversation_id) AS internal FROM scheduler_jobs j "
             "JOIN activities a ON a.id=j.activity_id "
             "WHERE j.status IN ('ready','yielded','waiting') "
             "AND a.status IN ('queued','paused','waiting','interrupted') AND NOT EXISTS "
@@ -435,13 +467,22 @@ class Coordinator:
         return [
             row
             for row in rows
-            if (row["lane"] == "chat" and settings.chat_enabled)
+            if (
+                row["lane"] == "chat"
+                and (row["internal"] or (settings.enabled and settings.chat_enabled))
+            )
             or (
-                not waking
+                settings.enabled
+                and not waking
                 and (
                     (row["lane"] == "plan" and settings.run_plans)
                     or (row["lane"] == "idle" and settings.autonomous_enabled)
                 )
+            )
+            or (
+                row["lane"] == "memory"
+                and not waking
+                and self.k.consolidation.allowed(row["activity_id"])
             )
         ]
 
@@ -465,23 +506,33 @@ class Coordinator:
 
     def _can_idle(self) -> bool:
         settings = self.settings()
-        if not settings.autonomous_enabled or not settings.idle_max_runs_per_day:
+        if (
+            not settings.enabled
+            or not settings.autonomous_enabled
+            or not settings.idle_max_runs_per_day
+        ):
             return False
         if self.k.lifecycle.state()["phase"] != "awake":
             return False
         return not self.db.rows(
             "SELECT 1 FROM scheduler_jobs WHERE status IN "
             "('held','waiting','ready','yielded','running') "
+            "AND (lane!='memory' OR (status!='held' AND EXISTS "
+            "(SELECT 1 FROM memory_consolidation_jobs m "
+            "WHERE m.activity_id=scheduler_jobs.activity_id "
+            "AND (m.manual=1 OR ?)))) "
             "UNION ALL SELECT 1 FROM work WHERE status IN ('running','unknown') "
             "UNION ALL SELECT 1 FROM activities WHERE status='running' "
             "UNION ALL SELECT 1 FROM deliveries WHERE status IN "
-            "('pending','sending','unknown') LIMIT 1"
+            "('pending','sending','unknown') LIMIT 1",
+            (self.k.consolidation.settings().enabled,),
         )
 
     def _start_idle(self) -> str | None:
         if not self._can_idle():
             return None
         now, settings = timestamp(self.clock.now()), self.settings()
+        multiplier = self.k.body.idle_multiplier()
         with self.db.transaction() as tx:
             state = tx.execute("SELECT * FROM scheduler_state WHERE id='main'").fetchone()
             day = self.clock.now().date().isoformat()
@@ -493,7 +544,12 @@ class Coordinator:
                 tx,
                 ActivityRequest(
                     kind="idle",
-                    goal=settings.idle_goal,
+                    goal=(
+                        "当前状态倾向休息或安静活动，请优先考虑等待、休息或轻量任务。\n"
+                        if multiplier > 1
+                        else ""
+                    )
+                    + settings.idle_goal,
                     origin="autonomous",
                 ),
             )
@@ -507,7 +563,10 @@ class Coordinator:
                 (
                     day,
                     used + 1,
-                    timestamp(self.clock.now() + timedelta(seconds=settings.idle_interval_seconds)),
+                    timestamp(
+                        self.clock.now()
+                        + timedelta(seconds=settings.idle_interval_seconds * multiplier)
+                    ),
                     now,
                 ),
             )
@@ -520,18 +579,26 @@ class Coordinator:
         if phase["phase"] == "sleeping":
             return phase["wake_at"]
         settings = self.settings()
-        if not settings.enabled or phase["phase"] == "winding_down":
-            return None
+        body_due = self.k.body.next_at()
+        if (
+            not settings.enabled
+            and not self.k.chat.has_work()
+            and not self.k.consolidation.has_work()
+        ) or phase["phase"] == "winding_down":
+            return body_due if phase["phase"] != "winding_down" else None
         now = self.clock.now()
-        due = []
-        candidates = self._candidates() if settings.chat_enabled else []
-        if settings.chat_enabled:
+        due = [body_due] if body_due else []
+        candidates = self._candidates(runnable_only=True)
+        if settings.chat_enabled or self.k.chat.has_work():
             due.extend(row["ready_at"] for row in candidates)
             deferred = self.db.rows(
                 "SELECT min(i.revisit_at) AS due FROM inbox i LEFT JOIN inbox_leases l "
                 "ON l.event_id=i.event_id "
-                "WHERE i.status='deferred' AND l.event_id IS NULL AND i.revisit_at>?",
-                (timestamp(now),),
+                "JOIN events e ON e.id=i.event_id "
+                "WHERE i.status='deferred' AND l.event_id IS NULL AND i.revisit_at>? "
+                "AND (? OR EXISTS(SELECT 1 FROM chat_conversations c "
+                "WHERE c.id=e.conversation_id))",
+                (timestamp(now), settings.enabled and settings.chat_enabled),
             )[0]["due"]
             if deferred:
                 due.append(deferred)
@@ -539,7 +606,11 @@ class Coordinator:
             if row["lane"] != "chat" and candidates:
                 continue
             due.append(row["due_at"] or timestamp(now))
-        if settings.run_plans and phase["phase"] == "awake" and not candidates:
+        if not candidates and phase["phase"] == "awake":
+            memory_due = self.k.consolidation.next_at()
+            if memory_due:
+                due.append(memory_due)
+        if settings.enabled and settings.run_plans and phase["phase"] == "awake" and not candidates:
             plan_due = self.k.plans.next_at()
             if plan_due:
                 due.append(plan_due)
@@ -573,27 +644,64 @@ class Coordinator:
         return selected
 
     def resume(self, activity_id: str) -> dict:
-        self.k.assert_context(activity_id)
+        if self.k.activities.get(activity_id)["kind"] == self.k.consolidation.kind:
+            return self.k.consolidation.retry(activity_id)
+        try:
+            self.k.assert_context(activity_id)
+        except StaleActivityContext as exc:
+            if exc.owner_id != activity_id:
+                raise AdmissionDenied("请先恢复创建该活动的原活动，再继续此活动") from None
         with self.db.transaction() as tx:
-            row = tx.execute(
-                "SELECT * FROM scheduler_jobs WHERE activity_id=?", (activity_id,)
-            ).fetchone()
-            if not row:
-                raise NotFound("调度活动不存在")
-            if row["status"] != "held":
-                raise Conflict("仅需要人工处理的活动可以重新接回调度")
-            if tx.execute(
-                "SELECT 1 FROM work WHERE activity_id=? AND status IN ('running','unknown')",
-                (activity_id,),
-            ).fetchone():
-                raise AdmissionDenied("请先核对未完成或未知的工作")
-            tx.execute(
-                "UPDATE scheduler_jobs SET status='ready',reason='操作者请求继续',updated_at=? "
-                "WHERE activity_id=?",
-                (timestamp(self.clock.now()), activity_id),
-            )
+            self.resume_in(tx, activity_id)
         self.k.notify()
         return {"activity_id": activity_id, "status": "ready"}
+
+    def resume_in(self, tx, activity_id: str) -> None:
+        row = tx.execute(
+            "SELECT * FROM scheduler_jobs WHERE activity_id=?", (activity_id,)
+        ).fetchone()
+        if not row:
+            raise NotFound("调度活动不存在")
+        if row["status"] != "held":
+            raise Conflict("仅需要人工处理的活动可以重新接回调度")
+        activity = tx.execute("SELECT status FROM activities WHERE id=?", (activity_id,)).fetchone()
+        if activity["status"] in ("completed", "cancelled", "failed"):
+            raise Conflict("已结束的活动不能接回调度")
+        if tx.execute(
+            "SELECT 1 FROM work WHERE activity_id=? AND status IN ('running','unknown')",
+            (activity_id,),
+        ).fetchone():
+            raise AdmissionDenied("请先核对未完成或未知的工作")
+        tx.execute(
+            "UPDATE activities SET status='paused',version=version+1,updated_at=? "
+            "WHERE id=? AND status='running'",
+            (timestamp(self.clock.now()), activity_id),
+        )
+        tx.execute("UPDATE activities SET pause_requested=0 WHERE id=?", (activity_id,))
+        tx.execute(
+            "UPDATE scheduler_jobs SET status='ready',reason='操作者请求继续',updated_at=? "
+            "WHERE activity_id=?",
+            (timestamp(self.clock.now()), activity_id),
+        )
+
+    def request_pause(self, activity_id: str) -> dict:
+        item = self.k.activities.get(activity_id)
+        if item["status"] != "running":
+            return self.k.activities.transition(activity_id, "paused", operator=True)
+        with self.db.transaction() as tx:
+            if tx.execute(
+                "SELECT 1 FROM work WHERE activity_id=? AND status='unknown'", (activity_id,)
+            ).fetchone():
+                raise AdmissionDenied("存在未知结果，请先在运行概览中核对")
+            tx.execute("UPDATE activities SET pause_requested=1 WHERE id=?", (activity_id,))
+            tx.execute(
+                "UPDATE scheduler_jobs SET status='held',"
+                "reason='等待安全边界暂停',updated_at=? WHERE activity_id=?",
+                (timestamp(self.clock.now()), activity_id),
+            )
+            audit(tx, "activity.pause_requested", activity_id, {}, timestamp(self.clock.now()))
+        self.k.notify()
+        return {"id": activity_id, "status": "pause_requested"}
 
     async def step(self) -> dict:
         if self.busy or self.k.agent.busy:
@@ -605,16 +713,30 @@ class Coordinator:
             self.busy = False
 
     async def _step(self) -> dict:
+        self.k.chat.deliver()
         self.k.lifecycle.tick()
+        phase = self.k.lifecycle.state()
+        if phase["phase"] == "waking" and not phase["paused"]:
+            self._expire_and_wake()
+        self.k.body.tick()
+        self.k.consolidation.discover()
         phase, settings = self.k.lifecycle.state(), self.settings()
         if (
             phase["paused"]
             or phase["phase"] in ("sleeping", "winding_down")
-            or not settings.enabled
+            or (
+                not settings.enabled
+                and not self.k.chat.has_work()
+                and not self.k.consolidation.has_work()
+            )
         ):
             reason = (
                 "运行已暂停"
                 if phase["paused"]
+                else "按已保存计划休息，等待唤醒"
+                if phase["phase"] == "sleeping"
+                else "等待在途工作或待核对结果收尾"
+                if phase["phase"] == "winding_down"
                 else "自动调度未启用"
                 if not settings.enabled
                 else "等待作息或当前工作收尾"
@@ -624,19 +746,18 @@ class Coordinator:
         self._reconcile()
         if self.k.lifecycle.state()["phase"] in ("sleeping", "winding_down"):
             return {"status": "waiting", "next_at": self.next_at()}
-        if settings.chat_enabled:
-            self._expire_and_wake()
-        else:
-            self.k.lifecycle.finish_waking()
+        self._expire_and_wake()
         state = self.db.rows("SELECT * FROM scheduler_state WHERE id='main'")[0]
         now = timestamp(self.clock.now())
         if state["next_dispatch_at"] and state["next_dispatch_at"] > now:
             return {"status": "waiting", "next_at": self.next_at()}
-        self._adopt_plans()
+        if settings.enabled:
+            self._adopt_plans()
+        self.k.consolidation.dispatch_due()
         jobs = self._ready_jobs()
         chats = [row for row in jobs if row["lane"] == "chat"]
         background = [row for row in jobs if row["lane"] != "chat"]
-        pending = self._candidates() if settings.chat_enabled else []
+        pending = self._candidates(runnable_only=True)
         candidates = [row for row in pending if row["ready_at"] <= now]
         fairness = bool(
             background and (chats or candidates) and state["chat_burst"] >= settings.max_chat_burst
@@ -657,6 +778,13 @@ class Coordinator:
             self._reason("等待新留言、到期计划或下一次空闲机会")
             return {"status": "waiting", "next_at": self.next_at()}
         job = self.db.rows("SELECT * FROM scheduler_jobs WHERE activity_id=?", (selected,))[0]
+        internal = bool(
+            self.db.rows(
+                "SELECT 1 FROM chat_conversations c "
+                "JOIN activities a ON a.conversation_id=c.id WHERE a.id=?",
+                (selected,),
+            )
+        )
         with self.db.transaction() as tx:
             tx.execute(
                 "UPDATE scheduler_jobs SET status='running',updated_at=? WHERE activity_id=?",
@@ -685,10 +813,12 @@ class Coordinator:
                 return "shutdown"
             if self.k.lifecycle.state()["paused"]:
                 return "operator_pause"
-            if not self.settings().enabled:
+            if job["lane"] == "memory" and not self.k.consolidation.allowed(selected):
+                return "activity_pause"
+            if not self.settings().enabled and not internal and job["lane"] != "memory":
                 return "disabled"
-            if job["lane"] != "chat" and self.settings().chat_enabled:
-                if (not fairness or boundaries > 1) and self._candidates():
+            if job["lane"] != "chat":
+                if (not fairness or boundaries > 1) and self._candidates(runnable_only=True):
                     return "new_messages"
             return None
 
@@ -698,7 +828,9 @@ class Coordinator:
                 self.finish(selected)
             else:
                 status = (
-                    "yielded"
+                    "held"
+                    if result.get("yielded") == "activity_pause"
+                    else "yielded"
                     if result.get("yielded")
                     else ("waiting" if result.get("retry_at") else "held")
                 )
@@ -728,7 +860,11 @@ class Coordinator:
                     timestamp(self.clock.now()),
                 )
             result = {"status": "held", "reason": "运行中断，等待核对"}
+        self.k.chat.deliver()
+        self.k.consolidation.discover()
+        self.k.consolidation.reconcile()
         self._finish_waking()
+        self.k.body.tick()
         self.k.notify()
         return {"status": "dispatched", "activity_id": selected, "result": result}
 

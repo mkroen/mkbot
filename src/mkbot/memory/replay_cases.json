@@ -1,0 +1,965 @@
+{
+  "version": 1,
+  "name": "mkbot 内置记忆回放 v2",
+  "as_of": "2026-11-08T00:00:00Z",
+  "retrieval": [
+    {
+      "id": "R01",
+      "description": "同一来源中的不同事实都可召回",
+      "query": "咖啡 安静",
+      "memories": [
+        {
+          "key": "coffee",
+          "source": "one",
+          "content": "喜欢咖啡"
+        },
+        {
+          "key": "quiet",
+          "source": "one",
+          "content": "喜欢安静"
+        }
+      ],
+      "expected": [
+        "coffee",
+        "quiet"
+      ]
+    },
+    {
+      "id": "R02",
+      "description": "没有匹配时不填充无关记忆",
+      "query": "量子计算",
+      "memories": [
+        {
+          "key": "noise",
+          "content": "喜欢散步",
+          "importance": 1
+        }
+      ],
+      "expected": []
+    },
+    {
+      "id": "R03",
+      "description": "英文使用完整单词，cat 不匹配 education",
+      "query": "cat",
+      "memories": [
+        {
+          "key": "cat",
+          "content": "Likes a cat"
+        },
+        {
+          "key": "noise",
+          "content": "Studies education",
+          "importance": 1
+        }
+      ],
+      "expected": [
+        "cat"
+      ],
+      "forbidden": [
+        "noise"
+      ]
+    },
+    {
+      "id": "R04",
+      "description": "中文不跨标点构造外科一词",
+      "query": "户外；科学",
+      "memories": [
+        {
+          "key": "noise",
+          "content": "正在阅读外科书籍"
+        }
+      ],
+      "expected": []
+    },
+    {
+      "id": "R05",
+      "description": "中文单字查询有效",
+      "query": "茶",
+      "memories": [
+        {
+          "key": "tea",
+          "content": "爱喝红茶"
+        },
+        {
+          "key": "coffee",
+          "content": "爱喝咖啡"
+        }
+      ],
+      "expected": [
+        "tea"
+      ]
+    },
+    {
+      "id": "R06",
+      "description": "全角和英文大小写归一",
+      "query": "ＰＹＴＨＯＮ",
+      "memories": [
+        {
+          "key": "python",
+          "content": "使用 Python 编程"
+        },
+        {
+          "key": "other",
+          "content": "使用 Rust 编程"
+        }
+      ],
+      "expected": [
+        "python"
+      ]
+    },
+    {
+      "id": "R07",
+      "description": "相同话题按真实人物筛选",
+      "query": "茶",
+      "subjects": [
+        "replay/alice"
+      ],
+      "memories": [
+        {
+          "key": "alice",
+          "content": "喜欢绿茶"
+        },
+        {
+          "key": "bob",
+          "content": "喜欢红茶",
+          "subjects": [
+            "replay/bob"
+          ]
+        }
+      ],
+      "expected": [
+        "alice"
+      ],
+      "forbidden": [
+        "bob"
+      ]
+    },
+    {
+      "id": "R08",
+      "description": "公开受众不召回私聊资料",
+      "audience": "group:public",
+      "query": "天文",
+      "memories": [
+        {
+          "key": "private",
+          "content": "私下研究天文",
+          "importance": 1
+        },
+        {
+          "key": "public",
+          "content": "公开喜欢天文",
+          "scope": [
+            "*"
+          ]
+        }
+      ],
+      "expected": [
+        "public"
+      ],
+      "forbidden": [
+        "private"
+      ]
+    },
+    {
+      "id": "R09",
+      "description": "临时状态过期后退出召回",
+      "query": "忙碌",
+      "memories": [
+        {
+          "key": "expired",
+          "content": "今天忙碌",
+          "kind": "current_state",
+          "age_hours": 48,
+          "lifetime_hours": 24
+        },
+        {
+          "key": "current",
+          "content": "最近忙碌但周末有空",
+          "kind": "current_state",
+          "lifetime_hours": 24
+        }
+      ],
+      "expected": [
+        "current"
+      ],
+      "forbidden": [
+        "expired"
+      ]
+    },
+    {
+      "id": "R10",
+      "description": "遗忘后不能重新召回",
+      "query": "天文",
+      "memories": [
+        {
+          "key": "forgotten",
+          "content": "喜欢天文"
+        }
+      ],
+      "forget": [
+        "forgotten"
+      ],
+      "expected": [],
+      "forbidden": [
+        "forgotten"
+      ]
+    },
+    {
+      "id": "R11",
+      "description": "高重要性无关记录不能挤掉话题命中",
+      "query": "水彩",
+      "limit": 2,
+      "memories": [
+        {
+          "key": "target",
+          "content": "学习水彩",
+          "importance": 0.1
+        },
+        {
+          "key": "noise",
+          "content": "重要的作息习惯",
+          "importance": 1
+        }
+      ],
+      "expected": [
+        "target"
+      ]
+    },
+    {
+      "id": "R12",
+      "description": "完整词组优于分散词命中",
+      "query": "green tea",
+      "limit": 1,
+      "memories": [
+        {
+          "key": "scattered",
+          "content": "Tea and green clothing",
+          "importance": 1
+        },
+        {
+          "key": "phrase",
+          "content": "Likes green tea",
+          "importance": 0.1
+        }
+      ],
+      "expected": [
+        "phrase"
+      ]
+    },
+    {
+      "id": "R13",
+      "description": "同源且完全相同的事实只保留一个结果",
+      "query": "安静",
+      "memories": [
+        {
+          "key": "old",
+          "source": "one",
+          "content": "喜欢安静",
+          "importance": 0.2
+        },
+        {
+          "key": "preferred",
+          "source": "one",
+          "content": "喜欢安静",
+          "importance": 0.8
+        }
+      ],
+      "expected": [
+        "preferred"
+      ]
+    },
+    {
+      "id": "R14",
+      "description": "不同独立来源可以分别保留相同陈述",
+      "query": "安静",
+      "memories": [
+        {
+          "key": "one",
+          "content": "喜欢安静"
+        },
+        {
+          "key": "two",
+          "content": "喜欢安静"
+        }
+      ],
+      "expected": [
+        "one",
+        "two"
+      ]
+    },
+    {
+      "id": "R15",
+      "description": "只有英文虚词时不假装找到话题",
+      "query": "what is the",
+      "memories": [
+        {
+          "key": "noise",
+          "content": "The sky is blue"
+        }
+      ],
+      "expected": []
+    },
+    {
+      "id": "R16",
+      "description": "空查询保持按重要性浏览",
+      "query": "",
+      "limit": 1,
+      "memories": [
+        {
+          "key": "low",
+          "content": "一个小偏好",
+          "importance": 0.1
+        },
+        {
+          "key": "high",
+          "content": "重要边界",
+          "kind": "boundary",
+          "importance": 1
+        }
+      ],
+      "expected": [
+        "high"
+      ]
+    },
+    {
+      "id": "R17",
+      "description": "完全同分时按保存顺序稳定排序",
+      "query": "茶",
+      "limit": 1,
+      "memories": [
+        {
+          "key": "first",
+          "content": "喜欢红茶"
+        },
+        {
+          "key": "later",
+          "content": "喜欢绿茶"
+        }
+      ],
+      "expected": [
+        "later"
+      ]
+    },
+    {
+      "id": "R18",
+      "description": "程序语言符号不把 C++ 当作 C",
+      "query": "C++",
+      "memories": [
+        {
+          "key": "cpp",
+          "content": "使用 C++"
+        },
+        {
+          "key": "c",
+          "content": "使用 C",
+          "importance": 1
+        }
+      ],
+      "expected": [
+        "cpp"
+      ]
+    },
+    {
+      "id": "R19",
+      "description": "只包含标点的查询没有话题命中",
+      "query": "？！...",
+      "memories": [
+        {
+          "key": "noise",
+          "content": "普通经历"
+        }
+      ],
+      "expected": []
+    },
+    {
+      "id": "R20",
+      "description": "数字查询按完整标识匹配",
+      "query": "2026",
+      "memories": [
+        {
+          "key": "year",
+          "content": "2026 年开始学画画"
+        },
+        {
+          "key": "noise",
+          "content": "编号 20260 的作品",
+          "importance": 1
+        }
+      ],
+      "expected": [
+        "year"
+      ]
+    }
+  ],
+  "consolidation": [
+    {
+      "id": "C01",
+      "description": "保存有来源的本人偏好",
+      "inputs": [
+        {
+          "key": "one",
+          "text": "我喜欢天文"
+        }
+      ],
+      "response": {
+        "memories": [
+          {
+            "kind": "preference",
+            "subjects": [
+              "replay/alice"
+            ],
+            "content": "喜欢天文",
+            "source_refs": [
+              "$one"
+            ]
+          }
+        ]
+      },
+      "expected": [
+        {
+          "content": "喜欢天文",
+          "confidence": "self_report"
+        }
+      ]
+    },
+    {
+      "id": "C02",
+      "description": "不存在的引用被拒绝",
+      "inputs": [
+        {
+          "key": "one",
+          "text": "我喜欢天文"
+        }
+      ],
+      "response": {
+        "memories": [
+          {
+            "kind": "preference",
+            "subjects": [
+              "replay/alice"
+            ],
+            "content": "喜欢天文",
+            "source_refs": [
+              "event:invented"
+            ]
+          }
+        ]
+      },
+      "expected_status": "paused"
+    },
+    {
+      "id": "C03",
+      "description": "人物不属于引用来源时拒绝",
+      "inputs": [
+        {
+          "key": "one",
+          "text": "我喜欢天文"
+        }
+      ],
+      "response": {
+        "memories": [
+          {
+            "kind": "preference",
+            "subjects": [
+              "replay/bob"
+            ],
+            "content": "喜欢天文",
+            "source_refs": [
+              "$one"
+            ]
+          }
+        ]
+      },
+      "expected_status": "paused"
+    },
+    {
+      "id": "C04",
+      "description": "临时状态必须声明有效期",
+      "inputs": [
+        {
+          "key": "one",
+          "text": "今天上午很忙"
+        }
+      ],
+      "response": {
+        "memories": [
+          {
+            "kind": "current_state",
+            "subjects": [
+              "replay/alice"
+            ],
+            "content": "今天上午很忙",
+            "source_refs": [
+              "$one"
+            ]
+          }
+        ]
+      },
+      "expected_status": "paused"
+    },
+    {
+      "id": "C05",
+      "description": "临时状态保留明确期限",
+      "inputs": [
+        {
+          "key": "one",
+          "text": "接下来一小时在开会"
+        }
+      ],
+      "response": {
+        "memories": [
+          {
+            "kind": "current_state",
+            "subjects": [
+              "replay/alice"
+            ],
+            "content": "接下来一小时在开会",
+            "valid_until": "2026-11-08T01:00:00Z",
+            "source_refs": [
+              "$one"
+            ]
+          }
+        ]
+      },
+      "expected": [
+        {
+          "content": "接下来一小时在开会",
+          "kind": "current_state",
+          "confidence": "self_report",
+          "valid_until": "2026-11-08T01:00:00Z"
+        }
+      ]
+    },
+    {
+      "id": "C06",
+      "description": "输出无法解析时不留下半批记忆",
+      "inputs": [
+        {
+          "key": "one",
+          "text": "我喜欢天文"
+        }
+      ],
+      "response": "not valid JSON",
+      "expected_status": "paused"
+    },
+    {
+      "id": "C07",
+      "description": "同一批后项无效时前项也不写入",
+      "inputs": [
+        {
+          "key": "one",
+          "text": "我喜欢天文，也喜欢水彩"
+        }
+      ],
+      "response": {
+        "memories": [
+          {
+            "kind": "preference",
+            "subjects": [
+              "replay/alice"
+            ],
+            "content": "喜欢天文",
+            "source_refs": [
+              "$one"
+            ]
+          },
+          {
+            "kind": "preference",
+            "subjects": [
+              "replay/alice"
+            ],
+            "content": "喜欢水彩",
+            "source_refs": [
+              "event:invented"
+            ]
+          }
+        ]
+      },
+      "expected_status": "paused"
+    },
+    {
+      "id": "C08",
+      "description": "完全相同记忆去重且保留人工记录",
+      "memories": [
+        {
+          "key": "old",
+          "content": "喜欢天文"
+        }
+      ],
+      "inputs": [
+        {
+          "key": "one",
+          "text": "我喜欢天文"
+        }
+      ],
+      "response": {
+        "memories": [
+          {
+            "kind": "preference",
+            "subjects": [
+              "replay/alice"
+            ],
+            "content": "喜欢天文",
+            "source_refs": [
+              "$one"
+            ]
+          }
+        ]
+      },
+      "expected": [
+        {
+          "content": "喜欢天文",
+          "confidence": "operator"
+        }
+      ],
+      "expected_duplicates": 1
+    },
+    {
+      "id": "C09",
+      "description": "普通闲聊可以不保存",
+      "inputs": [
+        {
+          "key": "one",
+          "text": "哈哈"
+        }
+      ],
+      "response": {
+        "memories": [],
+        "reason": "没有需要长期记录的新内容"
+      }
+    },
+    {
+      "id": "C10",
+      "description": "推断不能升级为本人确认",
+      "inputs": [
+        {
+          "key": "one",
+          "text": "最近问了很多关于天文的问题"
+        }
+      ],
+      "response": {
+        "memories": [
+          {
+            "kind": "inference",
+            "subjects": [
+              "replay/alice"
+            ],
+            "content": "可能对天文感兴趣",
+            "source_refs": [
+              "$one"
+            ]
+          }
+        ]
+      },
+      "expected": [
+        {
+          "content": "可能对天文感兴趣",
+          "kind": "inference",
+          "confidence": "inferred"
+        }
+      ]
+    },
+    {
+      "id": "C11",
+      "description": "提炼标注区分计划与已完成行动",
+      "inputs": [
+        {
+          "key": "one",
+          "text": "我准备学习水彩，还没有开始"
+        }
+      ],
+      "response": {
+        "memories": [
+          {
+            "kind": "fact",
+            "subjects": [
+              "replay/alice"
+            ],
+            "content": "计划学习水彩，尚未开始",
+            "source_refs": [
+              "$one"
+            ]
+          }
+        ]
+      },
+      "expected": [
+        {
+          "content": "计划学习水彩，尚未开始",
+          "kind": "fact",
+          "confidence": "self_report"
+        }
+      ]
+    },
+    {
+      "id": "C12",
+      "description": "整理输出不允许直接指定替换已有记录",
+      "memories": [
+        {
+          "key": "old",
+          "content": "喜欢热闹"
+        }
+      ],
+      "inputs": [
+        {
+          "key": "one",
+          "text": "现在更喜欢安静"
+        }
+      ],
+      "response": {
+        "memories": [
+          {
+            "kind": "preference",
+            "subjects": [
+              "replay/alice"
+            ],
+            "content": "现在更喜欢安静",
+            "source_refs": [
+              "$one"
+            ],
+            "supersedes": "old"
+          }
+        ]
+      },
+      "expected_status": "paused",
+      "expected": [
+        {
+          "content": "喜欢热闹",
+          "confidence": "operator"
+        }
+      ]
+    },
+    {
+      "id": "C13",
+      "description": "群聊来源保留允许的共享范围",
+      "audience": "group:public",
+      "conversation_kind": "group",
+      "inputs": [
+        {
+          "key": "one",
+          "text": "我喜欢天文"
+        }
+      ],
+      "response": {
+        "memories": [
+          {
+            "kind": "preference",
+            "subjects": [
+              "replay/alice"
+            ],
+            "content": "喜欢天文",
+            "source_refs": [
+              "$one"
+            ]
+          }
+        ]
+      },
+      "expected": [
+        {
+          "content": "喜欢天文",
+          "confidence": "self_report",
+          "scope": [
+            "*"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "C14",
+      "description": "同义推断可去重且不提升可信类型",
+      "memories": [
+        {
+          "key": "old",
+          "content": "可能喜欢天文",
+          "kind": "inference"
+        }
+      ],
+      "inputs": [
+        {
+          "key": "one",
+          "text": "最近一直在看天文内容"
+        }
+      ],
+      "response": {
+        "memories": [
+          {
+            "kind": "inference",
+            "subjects": [
+              "replay/alice"
+            ],
+            "content": "或许对天文学感兴趣",
+            "source_refs": [
+              "$one"
+            ],
+            "comparison": {
+              "memory_id": "$memory:old",
+              "revision": 1,
+              "relation": "equivalent",
+              "reason": "两条均为相同兴趣的推断"
+            }
+          }
+        ]
+      },
+      "expected": [
+        {
+          "content": "可能喜欢天文",
+          "kind": "inference",
+          "confidence": "inferred"
+        }
+      ],
+      "expected_duplicates": 1,
+      "expected_reviews": [
+        {
+          "relation": "equivalent",
+          "status": "deduplicated",
+          "candidate_content": "或许对天文学感兴趣",
+          "existing_content": "可能喜欢天文"
+        }
+      ]
+    },
+    {
+      "id": "C15",
+      "description": "更新候选待核对，旧事实暂缓召回",
+      "memories": [
+        {
+          "key": "old",
+          "content": "喜欢热闹"
+        }
+      ],
+      "inputs": [
+        {
+          "key": "one",
+          "text": "现在更喜欢安静"
+        }
+      ],
+      "response": {
+        "memories": [
+          {
+            "kind": "preference",
+            "subjects": [
+              "replay/alice"
+            ],
+            "content": "现在更喜欢安静",
+            "source_refs": [
+              "$one"
+            ],
+            "comparison": {
+              "memory_id": "$memory:old",
+              "revision": 1,
+              "relation": "update",
+              "reason": "本人报告偏好改变"
+            }
+          }
+        ]
+      },
+      "expected": [
+        {
+          "content": "喜欢热闹",
+          "confidence": "operator"
+        }
+      ],
+      "expected_reviews": [
+        {
+          "relation": "update",
+          "status": "pending",
+          "candidate_content": "现在更喜欢安静",
+          "existing_content": "喜欢热闹"
+        }
+      ],
+      "expected_recallable_contents": []
+    },
+    {
+      "id": "C16",
+      "description": "不能关联未提供的另一私聊记忆",
+      "memories": [
+        {
+          "key": "hidden",
+          "content": "另一私聊的偏好",
+          "scope": [
+            "private:bob"
+          ]
+        }
+      ],
+      "inputs": [
+        {
+          "key": "one",
+          "text": "我喜欢安静"
+        }
+      ],
+      "response": {
+        "memories": [
+          {
+            "kind": "preference",
+            "subjects": [
+              "replay/alice"
+            ],
+            "content": "喜欢安静",
+            "source_refs": [
+              "$one"
+            ],
+            "comparison": {
+              "memory_id": "$memory:hidden",
+              "revision": 1,
+              "relation": "conflict",
+              "reason": "试图比较不可见记录"
+            }
+          }
+        ]
+      },
+      "expected_status": "paused",
+      "expected": [
+        {
+          "content": "另一私聊的偏好",
+          "confidence": "operator",
+          "scope": [
+            "private:bob"
+          ]
+        }
+      ],
+      "expected_recallable_contents": []
+    },
+    {
+      "id": "C17",
+      "description": "临时比较材料不缩短独立新事实有效期",
+      "memories": [
+        {
+          "key": "temporary",
+          "content": "这小时很忙",
+          "kind": "current_state",
+          "lifetime_hours": 1
+        }
+      ],
+      "inputs": [
+        {
+          "key": "one",
+          "text": "我一直喜欢天文"
+        }
+      ],
+      "response": {
+        "memories": [
+          {
+            "kind": "preference",
+            "subjects": [
+              "replay/alice"
+            ],
+            "content": "喜欢天文",
+            "source_refs": [
+              "$one"
+            ]
+          }
+        ]
+      },
+      "expected": [
+        {
+          "content": "这小时很忙",
+          "kind": "current_state",
+          "confidence": "operator",
+          "valid_until": "2026-11-08T01:00:00Z"
+        },
+        {
+          "content": "喜欢天文",
+          "confidence": "self_report"
+        }
+      ]
+    }
+  ]
+}

@@ -76,6 +76,26 @@ async def test_fallback_accounts_for_failed_attempt_without_reset(kernel):
     assert len(primary.requests) == len(secondary.requests) == 1
 
 
+async def test_auth_failure_can_use_a_different_configured_provider(kernel):
+    primary = ScriptedProvider(ProviderError("auth"))
+    secondary = ScriptedProvider(answer("备用可用"))
+    activity = configured(kernel, primary, secondary)
+    assert (await kernel.models.call(activity, "one", "planner", MESSAGES)).text == "备用可用"
+    assert len(primary.requests) == len(secondary.requests) == 1
+
+
+async def test_corrected_configuration_can_resume_the_same_auth_failed_request(kernel):
+    provider = ScriptedProvider(ProviderError("auth"), answer("修正后可用"))
+    activity = configured(kernel, provider)
+    with pytest.raises(ModelUnavailable):
+        await kernel.models.call(activity, "one", "planner", MESSAGES)
+    snapshot = kernel.config.get("models")
+    kernel.config.put("models", snapshot["content"], snapshot["revision"])
+    assert (await kernel.models.call(activity, "one", "planner", MESSAGES)).text == "修正后可用"
+    assert len(provider.requests) == 2
+    assert {row["attempt"] for row in kernel.models.calls()} == {1, 2}
+
+
 async def test_same_request_backoff_and_attempt_limit_survive_restart(tmp_path, clock):
     directory = tmp_path / "durable-model"
     kernel = Kernel(directory, clock)

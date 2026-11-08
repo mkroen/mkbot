@@ -67,38 +67,40 @@ class BudgetManager:
 
     def settle(self, attempt_id: str, actual: list[Charge] | None) -> None:
         """actual=None 表示上游没有提供用量；保留保守预留。"""
+        with self.db.transaction() as tx:
+            self.settle_in(tx, attempt_id, actual)
+
+    def settle_in(self, tx, attempt_id: str, actual: list[Charge] | None) -> None:
+        """由结果核对服务在更新调用与工作状态的同一事务内结算。"""
         if actual is not None and (
             len({(c.scope, c.metric) for c in actual}) != len(actual)
             or any(c.amount < 0 for c in actual)
         ):
             raise ValueError("结算项目重复或数值为负")
-        with self.db.transaction() as tx:
-            rows = tx.execute("SELECT * FROM reservations WHERE id=?", (attempt_id,)).fetchall()
-            if not rows:
-                raise NotFound("调用没有预算预留")
-            if any(r["state"] == "released" for r in rows):
-                raise Conflict("已经释放的未执行调用不能结算")
-            amounts = (
-                {(c.scope, c.metric): c.amount for c in actual} if actual is not None else None
+        rows = tx.execute("SELECT * FROM reservations WHERE id=?", (attempt_id,)).fetchall()
+        if not rows:
+            raise NotFound("调用没有预算预留")
+        if any(r["state"] == "released" for r in rows):
+            raise Conflict("已经释放的未执行调用不能结算")
+        amounts = {(c.scope, c.metric): c.amount for c in actual} if actual is not None else None
+        if amounts is not None and set(amounts) != {(r["scope"], r["metric"]) for r in rows}:
+            raise Conflict("结算必须覆盖原预留的全部计量项")
+        for row in rows:
+            value = amounts[(row["scope"], row["metric"])] if amounts is not None else None
+            if row["state"] == "settled":
+                if value != row["actual"]:
+                    raise Conflict("结算结果不能被重复改写")
+                continue
+            tx.execute(
+                "UPDATE reservations SET state=?,actual=? WHERE id=? AND scope=? AND metric=?",
+                (
+                    "settled" if value is not None else "unknown",
+                    value,
+                    attempt_id,
+                    row["scope"],
+                    row["metric"],
+                ),
             )
-            if amounts is not None and set(amounts) != {(r["scope"], r["metric"]) for r in rows}:
-                raise Conflict("结算必须覆盖原预留的全部计量项")
-            for row in rows:
-                value = amounts[(row["scope"], row["metric"])] if amounts is not None else None
-                if row["state"] == "settled":
-                    if value != row["actual"]:
-                        raise Conflict("结算结果不能被重复改写")
-                    continue
-                tx.execute(
-                    "UPDATE reservations SET state=?,actual=? WHERE id=? AND scope=? AND metric=?",
-                    (
-                        "settled" if value is not None else "unknown",
-                        value,
-                        attempt_id,
-                        row["scope"],
-                        row["metric"],
-                    ),
-                )
 
     def release_unstarted(self, attempt_id: str) -> None:
         with self.db.transaction() as tx:

@@ -35,6 +35,7 @@ class ModelGateway:
         self.config, self.budgets = config, budgets
         self.providers: dict[str, Provider] = {}
         self.context_validator = None
+        self.image_loader = None
         self._lock = asyncio.Lock()
         with self.db.transaction() as tx:
             tx.execute("UPDATE model_calls SET status='unknown' WHERE status='running'")
@@ -67,9 +68,23 @@ class ModelGateway:
         routes = settings.roles.get(role)
         if not routes:
             raise NotFound(f"尚未配置模型用途 {role}")
+        images = [image for message in messages for image in message.images]
+        if len(images) > 4:
+            raise ValueError("单次模型请求最多包含 4 张图片")
+        image_urls = {}
+        if images:
+            routes = [route for route in routes if route.supports_images]
+            if not routes:
+                raise NotFound("当前模型路由未启用图片输入，请在模型配置中设置 supports_images")
+            if self.image_loader is None:
+                raise NotFound("图片附件服务尚未配置")
+            image_urls = {image.asset_id: self.image_loader(activity_id, image) for image in images}
         logical = {
             "role": role,
-            "messages": [m.model_dump(mode="json") for m in messages],
+            "messages": [
+                m.model_dump(mode="json", exclude={"images"} if not m.images else set())
+                for m in messages
+            ],
             "tools": [t.model_dump(mode="json") for t in (tools or [])],
             "max_output_tokens": max_output_tokens,
         }
@@ -81,13 +96,17 @@ class ModelGateway:
         providers = dict(self.providers)
         providers.update(
             {
-                name: ChatCompletionProvider(endpoint)
+                name: ChatCompletionProvider(
+                    endpoint, image_loader=lambda image: image_urls[image.asset_id]
+                )
                 for name, endpoint in settings.providers.items()
             }
         )
         for route in routes:
             if route.provider not in providers:
                 raise NotFound(f"尚未注册供应商适配器 {route.provider}")
+        auth_blocked = set()
+        retry_times = []
         for route in routes:
             request = ModelRequest(
                 model=route.model,
@@ -110,8 +129,12 @@ class ModelGateway:
                     raise ModelUnavailable("相同模型请求仍在执行或结果未知，需先核对")
                 if len(history) >= settings.max_attempts:
                     raise ModelUnavailable("该请求的累计尝试次数已达上限")
-                if history and history[-1]["error_kind"] in ("invalid_request", "auth"):
-                    raise ModelUnavailable("请求或凭据需要修正，暂不自动重试")
+                if (
+                    history
+                    and history[-1]["error_kind"] == "invalid_request"
+                    and history[-1]["route_revision"] == snapshot["revision"]
+                ):
+                    raise ModelUnavailable("请求配置需要修正，暂不自动重试")
                 # 首条路由是一次新调度；遵守上次保留的退避时间。
                 if route is routes[0] and history and history[-1]["retry_at"]:
                     if history[-1]["retry_at"] > timestamp(self.clock.now()):
@@ -122,8 +145,20 @@ class ModelGateway:
                     "SELECT * FROM model_circuits WHERE provider=?",
                     (route.provider,),
                 )
-                if circuits and circuits[0]["open_until"]:
+                latest = self.db.rows(
+                    "SELECT error_kind,route_revision FROM model_calls WHERE provider=? "
+                    "ORDER BY rowid DESC LIMIT 1",
+                    (route.provider,),
+                )
+                corrected_auth = False
+                if latest and latest[0]["error_kind"] == "auth":
+                    if latest[0]["route_revision"] == snapshot["revision"]:
+                        auth_blocked.add(route.provider)
+                        continue
+                    corrected_auth = True
+                if not corrected_auth and circuits and circuits[0]["open_until"]:
                     if circuits[0]["open_until"] > timestamp(self.clock.now()):
+                        retry_times.append(circuits[0]["open_until"])
                         continue
                 active = self.db.rows(
                     "SELECT count(*) AS n FROM model_calls WHERE status='running'"
@@ -178,7 +213,9 @@ class ModelGateway:
                     settings,
                     retry_after=exc.retry_after_seconds,
                 )
-                if exc.kind in ("invalid_request", "auth", "timeout"):
+                if exc.kind == "auth":
+                    auth_blocked.add(route.provider)
+                if exc.kind in ("invalid_request", "timeout"):
                     raise ModelUnavailable(f"模型调用停止：{exc.kind}") from None
                 continue
             except Exception:
@@ -225,15 +262,33 @@ class ModelGateway:
                 )
                 return reply
         history = self._history(activity_id, key)
-        circuit_times = self.db.rows(
-            "SELECT open_until FROM model_circuits WHERE open_until>?",
-            (timestamp(self.clock.now()),),
-        )
-        retry_times = [row["open_until"] for row in circuit_times]
-        if history and history[-1]["retry_at"]:
+        if len(history) >= settings.max_attempts:
+            raise ModelUnavailable("该请求的累计尝试次数已达上限")
+        if {route.provider for route in routes} <= auth_blocked:
+            raise ModelUnavailable("可用供应商的凭据需要修正并保存模型配置后再继续")
+        # 不让其他用途的熔断或已经过期的退避时间把本请求变成忙循环。
+        for route in routes:
+            if route.provider in auth_blocked:
+                continue
+            retry_times.extend(
+                row["open_until"]
+                for row in self.db.rows(
+                    "SELECT open_until FROM model_circuits WHERE provider=? AND open_until>?",
+                    (route.provider, timestamp(self.clock.now())),
+                )
+            )
+        if (
+            history
+            and history[-1]["retry_at"]
+            and history[-1]["retry_at"] > timestamp(self.clock.now())
+        ):
             retry_times.append(history[-1]["retry_at"])
         raise ModelUnavailable(
-            "可用路由均未完成请求", retry_at=min(retry_times) if retry_times else None
+            "可用路由均未完成请求",
+            retry_at=min(
+                (value for value in retry_times if value > timestamp(self.clock.now())),
+                default=None,
+            ),
         )
 
     def _start(
@@ -255,8 +310,19 @@ class ModelGateway:
             self.budgets.configure(
                 scopes[2], "model_attempts", settings.autonomous_daily_call_limit
             )
+        elif activity["origin"] == "maintenance" or parent["origin"] == "maintenance":
+            scopes.append(f"maintenance-day:{day}")
+            self.budgets.configure(
+                scopes[2], "micro_usd", settings.maintenance_daily_limit_micro_usd
+            )
+            self.budgets.configure(
+                scopes[2], "model_attempts", settings.maintenance_daily_call_limit
+            )
         # UTF-8 字节数加余量是保守预估，不把它冒充供应商 token 用量。
         upper_input = len(request.model_dump_json().encode()) + 1024
+        upper_input += (
+            sum(len(message.images) for message in request.messages) * route.image_input_tokens
+        )
         estimate = route.prices.cost(
             Usage(input_tokens=upper_input, output_tokens=request.max_output_tokens)
         )

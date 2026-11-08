@@ -1,3 +1,4 @@
+import asyncio
 from datetime import timedelta
 
 import pytest
@@ -5,6 +6,86 @@ from fastapi.testclient import TestClient
 
 from mkbot.api.app import create_app
 from mkbot.cli import admin_token, main
+
+
+def test_unknown_model_reconciliation_updates_call_ledger(client):
+    from test_model_gateway import MESSAGES, ScriptedProvider, answer, configured
+
+    from mkbot.models.contracts import ModelUnavailable, ProviderError
+
+    kernel = client.app.state.kernel
+    provider = ScriptedProvider(ProviderError("timeout"), answer("恢复后完成"))
+    activity = configured(kernel, provider)
+    with pytest.raises(ModelUnavailable):
+        asyncio.run(kernel.models.call(activity, "one", "planner", MESSAGES))
+    work = kernel.lifecycle.state()["work"][0]
+    assert client.post(f"/api/activities/{activity}/run").status_code == 423
+    assert len(provider.requests) == 1
+    response = client.post(
+        f"/api/work/{work['id']}/resolve",
+        json={"outcome": "failed", "detail": "供应商已确认本次请求失败"},
+    )
+    assert response.status_code == 200
+    assert kernel.models.calls()[0]["status"] == "failed"
+    assert kernel.activities.get(activity)["status"] == "paused"
+    kernel.activities.claim(activity)
+    assert (
+        asyncio.run(kernel.models.call(activity, "one", "planner", MESSAGES)).text == "恢复后完成"
+    )
+    assert len(provider.requests) == 2
+    assert any(row["reserved"] > 0 for row in kernel.budgets.usage())
+
+
+def test_unknown_tool_success_requires_original_result(client):
+    from test_model_gateway import ScriptedProvider, configured
+
+    from mkbot.domain.models import StrictModel
+    from mkbot.models.contracts import ToolCall
+    from mkbot.plugins.contracts import Manifest, Plugin, Tool, ToolOutcomeUnknown
+
+    kernel = client.app.state.kernel
+
+    class Arguments(StrictModel):
+        pass
+
+    async def external(context, arguments):
+        raise TimeoutError
+
+    kernel.plugins.register(
+        Plugin(
+            Manifest(id="external", name="外部操作", version="1", description="回执核对测试"),
+            (Tool("send", "外部操作", Arguments, external, effect="external"),),
+        )
+    )
+    activity = configured(kernel, ScriptedProvider())
+    call = ToolCall(id="one", name="external__send", arguments={})
+    with pytest.raises(ToolOutcomeUnknown):
+        asyncio.run(kernel.plugins.execute(activity, "one", call))
+    work = kernel.lifecycle.state()["work"][0]
+    response = client.post(
+        f"/api/work/{work['id']}/resolve",
+        json={"outcome": "succeeded", "detail": "没有附上可恢复的工具结果"},
+    )
+    assert response.status_code == 422
+    assert kernel.lifecycle.state()["work"][0]["status"] == "unknown"
+
+
+def test_manual_pause_also_holds_the_scheduler_job(client):
+    from mkbot.domain.models import ActivityRequest
+
+    kernel = client.app.state.kernel
+    item = kernel.activities.create(ActivityRequest(kind="plan", goal="阅读到一半时人工暂停"))
+    kernel.scheduler._adopt_plans()
+    assert kernel.scheduler.jobs()[0]["status"] == "ready"
+    assert client.post(f"/api/activities/{item['id']}/claim").status_code == 200
+    assert (
+        client.post(
+            f"/api/activities/{item['id']}/transition", json={"status": "paused"}
+        ).status_code
+        == 200
+    )
+    assert kernel.scheduler.jobs()[0]["status"] == "held"
+
 
 TOKEN = "test-token-local-000000000000"
 
@@ -33,6 +114,13 @@ def test_all_management_routes_require_auth(client):
         "plans",
         "people",
         "config/relationships",
+        "memory-consolidation",
+        "memory-consolidation/missing",
+        "memory-sources/event:missing",
+        "config/consolidation",
+        "config/self_context",
+        "character/body",
+        "config/body",
     ):
         assert client.get(f"/api/{path}").status_code == 401
     assert client.get("/healthz").json()["status"] == "ok"
@@ -43,6 +131,209 @@ def test_all_management_routes_require_auth(client):
     assert TOKEN not in response.text
     client.headers["Authorization"] = f"Bearer {TOKEN}"
     assert client.get("/api/status").status_code == 200
+
+
+def test_self_context_management_api_is_authenticated_scoped_and_versioned(client):
+    from test_self_context import all_records, memory
+
+    kernel = client.app.state.kernel
+    record = memory(kernel, "私聊中的自身经历", scope=["private:alice"])
+    client.headers.pop("Authorization")
+    assert client.post("/api/character/self-context", json={}).status_code == 401
+    client.headers["Authorization"] = f"Bearer {TOKEN}"
+    overview = client.post("/api/character/self-context", json={}).json()
+    assert all_records(overview)[0]["id"] == record["id"]
+    assert overview["mode"] == "management" and overview["context_preview"] is None
+    preview = client.post("/api/character/self-context", json={"audience": "private:bob"}).json()
+    assert all_records(preview) == []
+    assert preview["context_preview"]["audience"] == "private:bob"
+    assert client.post("/api/character/self-context", json={"days": 0}).status_code == 422
+    config = client.get("/api/config/self_context").json()
+    change = {
+        "expected_revision": config["revision"],
+        "content": config["content"] | {"max_memories": 2},
+    }
+    assert client.put("/api/config/self_context", json=change).status_code == 200
+    assert client.put("/api/config/self_context", json=change).status_code == 409
+    assert kernel.db.rows("SELECT * FROM memory_selections") == []
+    assert kernel.db.rows("SELECT * FROM activity_context_refs") == []
+
+
+def test_body_management_controls_validate_state_and_do_not_expose_private_reason_to_model(client):
+    config = client.get("/api/config/body").json()
+    invalid = config["content"] | {"timezone": "Invalid/Zone"}
+    assert (
+        client.put(
+            "/api/config/body", json={"expected_revision": config["revision"], "content": invalid}
+        ).status_code
+        == 422
+    )
+    snapshot = client.get("/api/character/body").json()
+    body = {
+        "expected_revision": snapshot["edit_revision"],
+        "energy": 42,
+        "social_load": 20,
+        "reason": "仅供管理员查看的校准说明",
+    }
+    result = client.post("/api/character/body/adjust", json=body)
+    assert result.status_code == 200 and result.json()["state"]["energy"] == 42
+    assert client.post("/api/character/body/adjust", json=body).status_code == 409
+    current = result.json()
+    assert "校准说明" not in str(current["summary"])
+    awake = client.post(
+        "/api/character/body/keep-awake",
+        json={"expected_revision": current["edit_revision"], "minutes": 30},
+    )
+    assert awake.status_code == 200 and awake.json()["state"]["keep_awake_until"]
+    client.headers.pop("Authorization")
+    assert client.post("/api/character/body/adjust", json=body).status_code == 401
+
+
+def test_affect_management_is_scoped_versioned_and_authenticated(client):
+    snapshot = client.get("/api/character/affect").json()
+    request = {
+        "expected_revision": snapshot["edit_revision"],
+        "valence": 20,
+        "tension": 30,
+        "curiosity": 70,
+        "reason": "只在本会话使用的校准",
+        "scope": ["private:test"],
+    }
+    assert client.post("/api/character/affect/adjust", json=request).status_code == 200
+    assert client.post("/api/character/affect/adjust", json=request).status_code == 409
+    public = client.get("/api/character/affect", params={"audience": "group:test"}).json()
+    assert public["scores"]["curiosity"] == 40 and public["history"] == []
+    private = client.get("/api/character/affect", params={"audience": "private:test"}).json()
+    assert private["scores"]["curiosity"] == pytest.approx(70, abs=0.1)
+    config = client.get("/api/config/affect").json()
+    config["content"]["half_life_hours"] = 0
+    assert (
+        client.put(
+            "/api/config/affect",
+            json={"expected_revision": config["revision"], "content": config["content"]},
+        ).status_code
+        == 422
+    )
+    client.headers.pop("authorization")
+    assert client.get("/api/character/affect").status_code == 401
+
+
+def test_memory_replay_api_runs_isolated_even_when_character_is_asleep(client, monkeypatch):
+    from mkbot.domain.models import SleepRequest
+    from mkbot.memory.replay import ReplaySuite, load_suite
+
+    suite = load_suite()
+    short = ReplaySuite(
+        name="管理回放",
+        as_of=suite.as_of,
+        retrieval=[suite.retrieval[0]],
+        consolidation=[suite.consolidation[0]],
+    )
+    monkeypatch.setattr("mkbot.memory.replay.load_suite", lambda: short)
+    kernel = client.app.state.kernel
+    wake = kernel.clock.now() + timedelta(hours=1)
+    kernel.lifecycle.request_sleep(SleepRequest(earliest_wake_at=wake, latest_wake_at=wake))
+    before = (kernel.memory.list(), kernel.models.calls(), kernel.inbox.list())
+    result = client.post("/api/memory/replay")
+    assert result.status_code == 200
+    assert result.json()["passed"] == result.json()["cases"] == 2
+    assert (kernel.memory.list(), kernel.models.calls(), kernel.inbox.list()) == before
+    assert kernel.lifecycle.state()["phase"] == "sleeping"
+    client.headers.pop("authorization")
+    assert client.post("/api/memory/replay").status_code == 401
+
+
+def test_memory_review_api_has_versioned_atomic_resolution_and_authentication(client):
+    from test_memory_review import known
+
+    kernel = client.app.state.kernel
+    old, new = known(kernel), known(kernel, "更喜欢安静")
+    request = {
+        "candidate_id": new["id"],
+        "candidate_revision": 1,
+        "existing_id": old["id"],
+        "existing_revision": 1,
+        "relation": "update",
+        "reason": "人工核对新旧陈述",
+    }
+    response = client.post("/api/memory-reviews", json=request)
+    assert response.status_code == 201
+    item = response.json()
+    assert client.get("/api/memory-reviews").json()["pending_count"] == 1
+    assert client.post("/api/memory/search", json={"audience": "private:alice"}).json() == []
+    resolution = {
+        "expected_revision": item["revision"],
+        "candidate_revision": item["candidate"]["revision"],
+        "existing_revision": item["existing"]["revision"],
+        "decision": "replace",
+        "reason": "已核对本人原话",
+    }
+    resolved = client.post(f"/api/memory-reviews/{item['id']}/resolve", json=resolution)
+    assert resolved.status_code == 200 and resolved.json()["result"]["content"] == "更喜欢安静"
+    assert (
+        client.post(f"/api/memory-reviews/{item['id']}/resolve", json=resolution).status_code == 409
+    )
+    client.headers.pop("authorization")
+    assert client.get("/api/memory-reviews").status_code == 401
+    assert client.post("/api/memory-reviews", json=request).status_code == 401
+
+
+def test_consolidation_management_configuration_and_source_redaction(client):
+    from test_consolidation import reviewed
+
+    from mkbot.memory.contracts import MemoryProposal
+
+    kernel = client.app.state.kernel
+    source = reviewed(kernel)
+    config = client.get("/api/config/consolidation").json()
+    assert not config["content"]["enabled"]
+    invalid = config["content"] | {"minimum_sources": 20, "max_batch_sources": 10}
+    assert (
+        client.put(
+            "/api/config/consolidation",
+            json={
+                "expected_revision": config["revision"],
+                "content": invalid,
+            },
+        ).status_code
+        == 422
+    )
+    content = config["content"] | {"max_records": 4}
+    assert (
+        client.put(
+            "/api/config/consolidation",
+            json={
+                "expected_revision": config["revision"],
+                "content": content,
+            },
+        ).status_code
+        == 200
+    )
+    assert (
+        client.put(
+            "/api/config/consolidation",
+            json={
+                "expected_revision": config["revision"],
+                "content": content,
+            },
+        ).status_code
+        == 409
+    )
+    item = client.get(f"/api/memory-sources/{source}").json()
+    assert item["text"] == "我喜欢天文" and not item["reply_delivered"]
+    memory = kernel.memory.propose(
+        MemoryProposal(
+            kind="preference",
+            subjects=["test/alice"],
+            content="喜欢天文",
+            source_refs=[source],
+        ),
+        operator=True,
+    )
+    kernel.memory.forget(memory["id"], memory["revision"])
+    assert client.get(f"/api/memory-sources/{source}").json()["redacted"]
+    assert client.get("/api/memory-sources/event:missing").status_code == 404
+    assert client.get("/api/memory-consolidation/missing").status_code == 404
 
 
 def test_plan_crud_rejects_stale_revision_and_audience_changes(client, clock):
@@ -203,9 +494,15 @@ def test_manual_reconciliation_cannot_finish_live_work(client):
     work_id = kernel.lifecycle.start_work("tool")
     endpoint = f"/api/work/{work_id}/resolve"
     payload = {"outcome": "failed", "detail": "已核对外部服务"}
+    assert client.get(f"/api/work/{work_id}").json()["work"]["status"] == "running"
+    client.headers.pop("Authorization")
+    assert client.get(f"/api/work/{work_id}").status_code == 401
+    assert client.post(endpoint, json=payload).status_code == 401
+    client.headers["Authorization"] = f"Bearer {TOKEN}"
     assert client.post(endpoint, json=payload).status_code == 409
     kernel.lifecycle.finish_work(work_id, "unknown")
     assert client.post(endpoint, json=payload).status_code == 200
+    assert client.post(endpoint, json=payload).status_code == 409
 
 
 def test_init_keeps_credentials_and_does_not_print_secret(tmp_path, monkeypatch, capsys):

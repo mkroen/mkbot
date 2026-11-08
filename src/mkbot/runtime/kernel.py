@@ -6,12 +6,22 @@ from pathlib import Path
 
 from mkbot.accounting.budgets import BudgetManager
 from mkbot.actions.outbox import Outbox
+from mkbot.assets.service import AssetService
+from mkbot.channels.internal import InternalChat
+from mkbot.character.affect import AffectService, AffectSettings
+from mkbot.character.body import BodyService
 from mkbot.character.relationships import RelationshipService, RelationshipSettings
+from mkbot.character.rhythm import BodySettings
+from mkbot.character.self_context import SelfContextService, SelfContextSettings
 from mkbot.domain.errors import NotFound
+from mkbot.memory.consolidation import MemoryConsolidation
+from mkbot.memory.consolidation_contracts import ConsolidationSettings
 from mkbot.memory.contracts import MemorySettings
+from mkbot.memory.review import MemoryReview
 from mkbot.memory.service import MemoryService
 from mkbot.models.contracts import GatewaySettings
 from mkbot.models.gateway import ModelGateway
+from mkbot.plugins.affect import affect_plugin
 from mkbot.plugins.life import life_plugin
 from mkbot.plugins.memory import memory_plugin
 from mkbot.plugins.notebook import notebook_plugin
@@ -21,10 +31,12 @@ from mkbot.plugins.relationships import relationships_plugin
 from mkbot.runtime.activities import ActivityService
 from mkbot.runtime.agent import AgentLoop, ExecutionSettings
 from mkbot.runtime.clock import Clock, SystemClock
+from mkbot.runtime.context import ContextBuilder
 from mkbot.runtime.coordinator import Coordinator
 from mkbot.runtime.inbox import InboxService
 from mkbot.runtime.lifecycle import Lifecycle
 from mkbot.runtime.plans import PlanService
+from mkbot.runtime.recovery import RecoveryService
 from mkbot.runtime.scheduling import SchedulerSettings
 from mkbot.storage.config import ConfigStore
 from mkbot.storage.database import Database
@@ -68,6 +80,11 @@ class Kernel:
                 self.config.get("execution")
             except NotFound:
                 self.config.put("execution", ExecutionSettings().model_dump(mode="json"), 0)
+            try:
+                self.config.get("body")
+            except NotFound:
+                self.config.put("body", BodySettings().model_dump(mode="json"), 0)
+            self.body = BodyService(self)
             self.lifecycle.recover()
             try:
                 self.config.get("memory")
@@ -78,6 +95,23 @@ class Kernel:
             except NotFound:
                 self.config.put("scheduler", SchedulerSettings().model_dump(mode="json"), 0)
             self.memory = MemoryService(self.lifecycle, self.config)
+            self.memory_review = MemoryReview(self)
+            self.memory.review_service = self.memory_review
+            try:
+                self.config.get("affect")
+            except NotFound:
+                self.config.put("affect", AffectSettings().model_dump(mode="json"), 0)
+            self.affect = AffectService(self)
+            try:
+                self.config.get("consolidation")
+            except NotFound:
+                self.config.put("consolidation", ConsolidationSettings().model_dump(mode="json"), 0)
+            self.consolidation = MemoryConsolidation(self)
+            try:
+                self.config.get("self_context")
+            except NotFound:
+                self.config.put("self_context", SelfContextSettings().model_dump(mode="json"), 0)
+            self.self_context = SelfContextService(self)
             try:
                 self.config.get("relationships")
             except NotFound:
@@ -85,7 +119,10 @@ class Kernel:
             self.relationships = RelationshipService(self)
             self.memory.on_invalidate = self.relationships.invalidate_refs
             self.plans = PlanService(self)
+            self.assets = AssetService(self, data_dir / "assets")
+            self.chat = InternalChat(self)
             self.models = ModelGateway(self.lifecycle, self.config, self.budgets)
+            self.models.image_loader = self.assets.image_data_url
             self.models.context_validator = self.assert_context
             self.plugins = PluginRegistry(self.lifecycle, self.models)
             self.plugins.memory = self.memory
@@ -95,11 +132,15 @@ class Kernel:
             self.outbox.context_validator = self.assert_context
             self.outbox.context_provider = self.memory.references
             self.outbox.on_sent = self.on_sent
+            self.context = ContextBuilder(self)
             self.agent = AgentLoop(self)
             self.scheduler = Coordinator(self)
+            self.recovery = RecoveryService(self)
             self.plugins.register(life_plugin(self.scheduler))
             self.plugins.register(plans_plugin(self.plans))
             self.plugins.register(relationships_plugin(self.relationships))
+            self.plugins.register(affect_plugin(self.affect))
+            self.body.sync()
         except BaseException:
             if hasattr(self, "db"):
                 self.db.close()
@@ -115,6 +156,7 @@ class Kernel:
 
     def on_sent(self, activity_id: str) -> None:
         self.relationships.commit(activity_id)
+        self.affect.commit(activity_id)
         self.memory.commit_uses(activity_id)
         self.notify()
 

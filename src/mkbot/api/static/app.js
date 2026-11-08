@@ -1,4 +1,9 @@
-"use strict";
+import { createChat } from "./chat.mjs";
+import { createConsolidation } from "./consolidation.mjs";
+import { createSelfContext } from "./self-context.mjs";
+import { createBody } from "./body.mjs";
+import { createAffect } from "./affect.mjs";
+import { createMemoryReview } from "./memory-review.mjs";
 const $ = (id) => document.getElementById(id);
 let token = sessionStorage.getItem("mkbot-token") || "";
 let revision = 0;
@@ -19,14 +24,22 @@ let editingPerson = null;
 let personRequest = 0;
 let relationshipRevision = 0;
 let relationshipContent = {};
+let recoveringWork = null;
+let recoveryRequest = 0;
 const titles = {
+  chat: "内部聊天",
   overview: "运行概览",
-  scheduler: "调度与作息",
+  scheduler: "运行调度",
+  body: "作息与状态",
+  affect: "感受与好奇",
   activities: "运行活动",
   plans: "目标与计划",
   inbox: "留言收件箱",
   persona: "人格配置",
+  self: "自我近况",
   memory: "记忆与画像",
+  consolidation: "记忆整理",
+  reviews: "记忆核对",
   people: "人物关系",
   models: "模型与路由",
   plugins: "能力插件",
@@ -34,6 +47,9 @@ const titles = {
   audit: "运行记录",
 };
 const labels = {
+  model: "模型请求",
+  tool: "工具操作",
+  delivery: "消息投递",
   ready: "待执行",
   yielded: "已让出前台",
   held: "需要处理",
@@ -41,6 +57,7 @@ const labels = {
   chat: "会话留言",
   idle: "自主活动",
   plan: "计划",
+  memory: "记忆整理",
   succeeded: "成功",
   awake: "清醒",
   winding_down: "正在收尾",
@@ -122,12 +139,18 @@ function empty(text) {
   return `<div class="empty">${escapeHtml(text)}</div>`;
 }
 const descriptions = {
+  chat: "在内部会话中交流、使用附件，并查看每一轮活动。",
   overview: "照看角色的日常，也看清每一次行动。",
   activities: "查看每轮执行、暂停原因和实际结果。",
   plans: "记下想做的事，把每一次进展留给之后的自己。",
   inbox: "按会话查看留言与审阅结果，无需逐条回应。",
   persona: "定义角色是谁、如何表达，以及对什么感兴趣。",
+  self: "看看自己经历了什么、正在想什么，以及还有哪些事情没做完。",
+  body: "安排一天的节奏，照看精力与相处中的负荷。",
+  affect: "看见经历带来的感受，也为新的兴趣留一点空间。",
   memory: "管理相处中的记忆、来源和分享边界。",
+  consolidation: "从相处与真实观察中留下值得记住的经历。",
+  reviews: "对照新旧陈述，决定保留什么，以及如何解释变化。",
   people: "看看认识的人、相处的变化，以及彼此的边界。",
   plugins: "通过能力描述和工具，让角色学会新的技能。",
   scheduler: "安排清醒时的活动，留出等待和休息的时间。",
@@ -354,10 +377,10 @@ function lifecycleView(state) {
     ? state.work
         .map(
           (x) =>
-            `<div class="job-line"><div><strong>${escapeHtml(x.kind)}</strong><p>${when(x.started_at)} · ${escapeHtml(x.detail || "正在执行")}</p></div><span class="badge">${labels[x.status]}</span></div>`,
+            `<div class="job-line"><div><strong>${escapeHtml(labels[x.kind] || x.kind)}</strong><p>${when(x.started_at)} · ${escapeHtml(x.detail || (x.status === "unknown" ? "结果待核对" : "正在执行"))}</p>${x.status === "unknown" ? `<button class="text-button" data-recover="${escapeHtml(x.id)}">核对结果 →</button>` : ""}</div><span class="badge">${labels[x.status]}</span></div>`,
         )
         .join("")
-    : empty("没有待核对的工作，所有行动都已收尾");
+    : empty("没有执行中或待核对的工作");
 }
 function jobLines(jobs, controls = false) {
   return jobs.length
@@ -369,13 +392,55 @@ function jobLines(jobs, controls = false) {
         .join("")
     : empty("还没有调度活动");
 }
+function recoveryFields() {
+  if (!recoveringWork) return;
+  const kind = recoveringWork.resolution_kind;
+  const needsResult =
+    $("recovery-outcome").value === "succeeded" && kind !== "work";
+  $("recovery-result-field").hidden = !needsResult;
+  $("recovery-result").required = needsResult;
+  $("recovery-usage-field").hidden = kind !== "model";
+  $("recovery-cancel-option").hidden = kind === "delivery";
+  $("recovery-cancel-option").disabled = kind === "delivery";
+  $("recovery-result-label").textContent =
+    kind === "delivery" ? "平台发送回执（JSON）" : "实际返回结果（JSON）";
+  $("recovery-result").placeholder =
+    kind === "model"
+      ? '{"text": "原模型实际返回的文本", "tool_calls": []}'
+      : kind === "tool"
+        ? '{"ok": true, "data": {"receipt_id": "实际回执编号"}}'
+        : '{"message_id": "平台确认的消息编号"}';
+}
+async function openRecovery(workId) {
+  const request = ++recoveryRequest;
+  const item = await api(`work/${encodeURIComponent(workId)}`);
+  if (request !== recoveryRequest) return;
+  if (item.work.status !== "unknown")
+    throw new Error("该工作状态已变化，请刷新后检查");
+  recoveringWork = item;
+  $("recovery-form").reset();
+  const record = item.record || {};
+  $("recovery-summary").textContent = [
+    labels[item.work.kind] || item.work.kind,
+    record.provider,
+    record.model,
+    record.tool,
+    record.conversation_id,
+    item.work.activity_id ? `活动 ${item.work.activity_id}` : "",
+  ]
+    .filter(Boolean)
+    .join(" · ");
+  recoveryFields();
+  $("recovery-editor").hidden = false;
+  $("recovery-editor").scrollIntoView({ behavior: "smooth", block: "start" });
+}
 function schedulerSummary(state) {
   $("scheduler-badge").textContent = state.settings.enabled
     ? "已开启"
     : "未开启";
   $("scheduler-reason").textContent = state.settings.enabled
     ? state.last_reason
-    : "自动调度尚未开启，可先配置模型与角色。";
+    : "模型自动调度未开启；内部聊天、记忆整理与作息使用各自的规则。";
   $("scheduler-next").textContent = state.next_at
     ? when(state.next_at)
     : "等待事件";
@@ -434,6 +499,23 @@ async function saveScheduler(content) {
   schedulerSummary(await api("scheduler"));
   notice("调度配置已保存，下一次安全调度时生效");
 }
+function activityButtons(item) {
+  if (["completed", "cancelled", "failed"].includes(item.status)) return "";
+  const id = escapeHtml(item.id);
+  if (item.kind === "memory_consolidation")
+    return `<a class="source-link" href="#consolidation">查看整理批次</a><button data-transition="${id}" data-status="cancelled">取消</button>`;
+  let controls = `<button data-run="${id}" class="primary">运行这一轮</button>`;
+  if (["queued", "paused", "waiting", "interrupted"].includes(item.status))
+    controls += `<button data-claim="${id}">手动接取</button>`;
+  if (item.status === "running")
+    controls += `<button data-transition="${id}" data-status="completed">标记完成</button>`;
+  if (item.status !== "paused")
+    controls += `<button data-transition="${id}" data-status="paused">暂停活动</button>`;
+  return (
+    controls +
+    `<button data-transition="${id}" data-status="cancelled">取消</button>`
+  );
+}
 async function activities() {
   const rows = (await api("activities")).filter(
     (item) => item.kind !== "long_term_goal",
@@ -442,7 +524,7 @@ async function activities() {
     ? rows
         .map(
           (x) =>
-            `<article class="row-card"><div class="row-top"><strong>${escapeHtml(x.goal)}</strong><span class="badge">${escapeHtml(labels[x.status] || x.status)}</span></div><div class="row-meta">${escapeHtml(x.kind)} · ${when(x.created_at)} · ${x.steps} 步</div>${x.checkpoint.agent?.result?.text ? `<p>${escapeHtml(x.checkpoint.agent.result.text)}</p>` : ""}${x.checkpoint.agent?.stopped_reason ? `<p class="muted">${escapeHtml(x.checkpoint.agent.stopped_reason)}</p>` : ""}<div class="button-row">${["queued", "paused", "waiting", "interrupted", "running"].includes(x.status) ? `<button data-run="${x.id}" class="primary">运行这一轮</button>` : ""}${["queued", "paused", "waiting", "interrupted"].includes(x.status) ? `<button data-claim="${x.id}">手动接取</button>` : ""}${x.status === "running" ? `<button data-transition="${x.id}" data-status="completed">标记完成</button><button data-transition="${x.id}" data-status="paused">保存并暂停</button>` : ""}${!["completed", "cancelled", "failed"].includes(x.status) ? `<button data-transition="${x.id}" data-status="cancelled">取消</button>` : ""}</div></article>`,
+            `<article class="row-card"><div class="row-top"><strong>${escapeHtml(x.goal)}</strong><span class="badge">${escapeHtml(labels[x.status] || x.status)}</span></div><div class="row-meta">${escapeHtml(x.kind)} · ${when(x.created_at)} · ${x.steps} 步</div>${x.checkpoint.agent?.result?.text ? `<p>${escapeHtml(x.checkpoint.agent.result.text)}</p>` : ""}${x.checkpoint.agent?.stopped_reason ? `<p class="muted">${escapeHtml(x.checkpoint.agent.stopped_reason)}</p>` : ""}<div class="button-row">${activityButtons(x)}</div></article>`,
         )
         .join("")
     : empty("还没有运行活动");
@@ -571,13 +653,14 @@ const scopeText = (scope) =>
 function memoryCard(item, editable = true) {
   const expired = item.valid_until && new Date(item.valid_until) <= new Date();
   return `<article class="row-card memory-card">
-    <div class="row-top"><strong>${escapeHtml(item.subjects.join(" · ") || "已清理人物信息")}<span class="type-label">${escapeHtml(labels[item.kind])}</span></strong><span class="badge">${escapeHtml(labels[item.tier] || "长期")}${item.bucket === "protected" ? " · 保护中" : ""}${expired ? " · 已过期" : ""}</span></div>
+    <div class="row-top"><strong>${escapeHtml(item.subjects.join(" · ") || "已清理人物信息")}<span class="type-label">${escapeHtml(labels[item.kind])}</span></strong><span class="badge">${escapeHtml(labels[item.tier] || "长期")}${item.bucket === "protected" ? " · 保护中" : ""}${expired ? " · 已过期" : ""}${item.status === "pending" ? " · 待核对" : item.status && item.status !== "active" ? " · " + escapeHtml(labels[item.status] || item.status) : ""}</span></div>
     <p>${escapeHtml(item.content || "内容已遗忘")}</p>
+    ${item.recall_explanation ? `<p class="muted small-copy">${item.recall_explanation.mode === "browse" ? "浏览结果：按重要性、活跃度与时间选择。" : `匹配词：${escapeHtml(item.recall_explanation.matched_terms.slice(0, 8).join("、"))}${item.recall_explanation.matched_terms.length > 8 ? " 等" : ""}。关键词匹配不代表内容已经核实。`}</p>` : ""}
     <div class="row-meta">${escapeHtml(labels[item.confidence])} · 版本 ${item.revision}${item.current_activation !== undefined ? ` · 当前活跃度 ${Number(item.current_activation).toFixed(2)}` : ""} · ${when(item.occurred_at)}</div>
     <details><summary>范围与来源</summary><dl class="memory-details">
       ${item.use_scope ? `<dt>可用于</dt><dd>${escapeHtml(scopeText(item.use_scope))}</dd><dt>可表达给</dt><dd>${escapeHtml(scopeText(item.disclosure_scope))}</dd>` : ""}
       <dt>有效至</dt><dd>${item.valid_until ? when(item.valid_until) : "未设截止时间"}</dd>
-      <dt>根来源</dt><dd>${item.source_refs.map(escapeHtml).join("<br>")}</dd>
+      <dt>根来源</dt><dd>${item.source_refs.map((ref) => `<button class="source-link" data-memory-source="${escapeHtml(ref)}">${escapeHtml(ref)}</button>`).join(" ")}</dd>
       <dt>记录编号</dt><dd>${escapeHtml(item.id)}</dd></dl></details>
     ${editable ? `<div class="button-row">${item.status === "active" ? `<button data-memory-edit="${item.id}">编辑</button><button data-memory-forget="${item.id}" class="danger-text">遗忘</button>` : `<span class="badge">${escapeHtml(labels[item.status])}</span>`}<button data-memory-history="${item.id}">修订记录</button></div>` : ""}
   </article>`;
@@ -780,7 +863,74 @@ function personEditor(item = null) {
   $("person-reason").value = "";
   $("person-editor").scrollIntoView({ behavior: "smooth", block: "start" });
 }
+const chat = createChat({
+  api,
+  getToken: () => token,
+  isActive: () => currentView === "chat" && Boolean(token),
+  navigate,
+  notice,
+});
+const consolidation = createConsolidation({
+  api,
+  action,
+  notice,
+  escapeHtml,
+  when,
+  memoryCard,
+});
+const selfContext = createSelfContext({
+  api,
+  action,
+  notice,
+  escapeHtml,
+  when,
+  memoryCard,
+  addMemory: async () => {
+    await navigate("memory");
+    memoryEditor();
+    $("memory-subjects").value = "self";
+    $("memory-kind").value = "experience";
+    $("memory-expiry").required = false;
+  },
+  manageMemories: async () => {
+    memoryOffset = 0;
+    $("memory-subject").value = "self";
+    $("memory-tier").value = "";
+    $("memory-status").value = "active";
+    await navigate("memory");
+  },
+});
+const body = createBody({
+  api,
+  action,
+  notice,
+  escapeHtml,
+  when,
+  onStatus: lifecycleView,
+});
+const affect = createAffect({
+  api,
+  action,
+  notice,
+  escapeHtml,
+  when,
+  memoryCard,
+});
+const memoryReview = createMemoryReview({
+  api,
+  action,
+  notice,
+  escapeHtml,
+  when,
+  memoryCard,
+});
 const loaders = {
+  chat: () => chat.enter(),
+  consolidation: () => consolidation.enter(),
+  reviews: () => memoryReview.enter(),
+  self: () => selfContext.enter(),
+  body: () => body.enter(),
+  affect: () => affect.enter(),
   overview,
   plans,
   scheduler,
@@ -822,7 +972,14 @@ $("logout").addEventListener("click", () => {
   location.reload();
 });
 async function navigate(view) {
-  currentView = titles[view] ? view : "overview";
+  chat.stop();
+  consolidation.stop();
+  memoryReview.stop();
+  selfContext.stop();
+  body.stop();
+  affect.stop();
+  currentView = titles[view] ? view : "chat";
+  document.body.classList.toggle("chat-mode", currentView === "chat");
   document.querySelectorAll(".view").forEach((element) => {
     element.hidden = element.id !== currentView;
   });
@@ -1013,6 +1170,70 @@ $("plan-list").addEventListener("click", (event) => {
       await navigate("activities");
   });
 });
+$("work-list").addEventListener("click", (event) => {
+  const button = event.target.closest("[data-recover]");
+  if (button) action(() => openRecovery(button.dataset.recover));
+});
+$("recovery-outcome").addEventListener("change", recoveryFields);
+$("recovery-close").addEventListener("click", () => {
+  recoveryRequest++;
+  recoveringWork = null;
+  $("recovery-editor").hidden = true;
+});
+$("recovery-form").addEventListener("submit", (event) => {
+  event.preventDefault();
+  const item = recoveringWork;
+  const button = $("recovery-save");
+  if (!item || button.disabled) return;
+  action(async () => {
+    button.disabled = true;
+    try {
+      const outcome = $("recovery-outcome").value;
+      const detail = $("recovery-detail").value.trim();
+      if (!detail) throw new Error("请填写核对依据");
+      let response;
+      if (item.resolution_kind === "delivery") {
+        response = await api(`deliveries/${item.record.id}/reconcile`, "POST", {
+          status: outcome === "succeeded" ? "sent" : "failed",
+          detail,
+          receipt:
+            outcome === "succeeded"
+              ? JSON.parse($("recovery-result").value)
+              : null,
+        });
+      } else {
+        const payload = { outcome, detail };
+        if (
+          outcome === "succeeded" &&
+          ["model", "tool"].includes(item.resolution_kind)
+        )
+          payload[
+            item.resolution_kind === "model" ? "model_reply" : "tool_result"
+          ] = JSON.parse($("recovery-result").value);
+        if (
+          item.resolution_kind === "model" &&
+          $("recovery-usage").value.trim()
+        )
+          payload.usage = JSON.parse($("recovery-usage").value);
+        response = await api(`work/${item.work.id}/resolve`, "POST", payload);
+      }
+      if (recoveringWork?.work.id === item.work.id) {
+        recoveringWork = null;
+        $("recovery-editor").hidden = true;
+      }
+      await overview();
+      notice(
+        item.resolution_kind === "delivery"
+          ? "投递回执已保存，消息和工作状态已同步。"
+          : response.context_valid === false
+            ? "核对已保存；原资料已失效，旧结果已丢弃，请重新建立活动。"
+            : "核对已保存，可从运行活动或调度页继续原活动；累计费用与次数保留。",
+      );
+    } finally {
+      button.disabled = false;
+    }
+  });
+});
 $("activity-list").addEventListener("click", (e) => {
   const button = e.target.closest("button");
   if (!button) return;
@@ -1198,6 +1419,49 @@ $("memory-forget-confirm").addEventListener("click", () =>
     notice(`已遗忘 ${result.affected_ids.length} 条相关记忆，原始聊天日志保留`);
   }),
 );
+let memoryReplayReport = null;
+$("memory-replay-run").addEventListener("click", () =>
+  action(async () => {
+    $("memory-replay-run").disabled = true;
+    $("memory-replay-status").textContent = "正在独立临时实例中回放，请稍候…";
+    try {
+      const report = await api("memory/replay", "POST");
+      memoryReplayReport = report;
+      $("memory-replay-status").textContent =
+        `${report.passed} / ${report.cases} 个场景通过，${report.failed} 项未通过。真实模型调用：${report.real_model_calls}。`;
+      $("memory-replay-download").hidden = false;
+      $("memory-replay-result").innerHTML = [
+        ["召回", report.retrieval],
+        ["整理输出", report.consolidation],
+      ]
+        .map(
+          ([name, rows]) =>
+            `<details><summary>${name} · ${rows.filter((row) => row.passed).length} / ${rows.length} 通过</summary>${rows.map((row) => `<article class="row-card"><div class="row-top"><strong>${escapeHtml(row.id)} · ${escapeHtml(row.description || "回放场景")}</strong><span class="badge">${row.passed ? "通过" : "未通过"}</span></div>${row.passed ? "" : `<p class="error">${escapeHtml(row.error || "与标注结果不同，请下载报告查看缺失、额外内容和属性差异。")}</p>`}</article>`).join("")}</details>`,
+        )
+        .join("");
+    } catch (error) {
+      $("memory-replay-status").textContent = memoryReplayReport
+        ? "本次回放未完成，上一份报告仍可下载。"
+        : "本次回放未完成，请查看错误提示。";
+      throw error;
+    } finally {
+      $("memory-replay-run").disabled = false;
+    }
+  }),
+);
+$("memory-replay-download").addEventListener("click", () => {
+  if (!memoryReplayReport) return;
+  const url = URL.createObjectURL(
+    new Blob([JSON.stringify(memoryReplayReport, null, 2)], {
+      type: "application/json;charset=utf-8",
+    }),
+  );
+  const link = document.createElement("a");
+  link.href = url;
+  link.download = "mkbot-memory-replay.json";
+  link.click();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+});
 $("memory-preview-form").addEventListener("submit", (e) => {
   e.preventDefault();
   action(async () => {

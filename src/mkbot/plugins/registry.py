@@ -7,7 +7,7 @@ from uuid import uuid4
 
 from pydantic import ValidationError
 
-from mkbot.domain.errors import Conflict, ContextInvalidated, NotFound
+from mkbot.domain.errors import Conflict, ContextInvalidated, NotFound, StaleActivityContext
 from mkbot.models.contracts import ModelUnavailable, ToolCall, ToolDefinition
 from mkbot.models.gateway import ModelGateway
 from mkbot.plugins.context import PluginContext
@@ -117,7 +117,7 @@ class PluginRegistry:
             tx.execute(
                 "INSERT INTO "
                 "tool_calls(id,activity_id,invocation_key,fingerprint,tool,work_id,"
-                "status,started_at,evidence_kind) VALUES(?,?,?,?,?,?,?,?,?)",
+                "status,started_at,evidence_kind,arguments,effect) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
                 (
                     call_id,
                     activity_id,
@@ -128,6 +128,8 @@ class PluginRegistry:
                     "running",
                     timestamp(self.clock.now()),
                     tool.evidence_kind,
+                    arguments.model_dump_json(),
+                    tool.effect,
                 ),
             )
             audit(
@@ -137,13 +139,25 @@ class PluginRegistry:
                 {"tool": call.name, "activity_id": activity_id},
                 timestamp(self.clock.now()),
             )
+        result = None
         try:
             async with asyncio.timeout(tool.timeout_seconds):
                 result = ToolResult.model_validate(await tool.handler(context, arguments))
-                if self.context_validator:
-                    self.context_validator(activity_id)
                 if len(result.model_dump_json().encode()) > 64_000:
                     raise ValueError("工具结果超过大小限制")
+                if self.context_validator:
+                    self.context_validator(activity_id)
+        except StaleActivityContext:
+            if result is not None:
+                self._finish(call_id, work_id, "succeeded" if result.ok else "failed", result)
+                raise
+            if tool.effect == "read_only":
+                self._finish(
+                    call_id, work_id, "failed", ToolResult(ok=False, error="近况变化，读取未完成")
+                )
+                raise
+            self._finish(call_id, work_id, "unknown", None)
+            raise ToolOutcomeUnknown("工具执行中近况发生变化，请先核对实际结果") from None
         except ContextInvalidated:
             self._finish(call_id, work_id, "invalidated", None)
             raise

@@ -16,12 +16,24 @@ class ToolCall(StrictModel):
     arguments: dict[str, Any]
 
 
+class ImageInput(StrictModel):
+    asset_id: str = Field(min_length=1, max_length=80)
+    detail: Literal["auto", "low", "high"] = "auto"
+
+
 class Message(StrictModel):
     role: Literal["system", "user", "assistant", "tool"]
     content: str = Field(default="", max_length=200_000)
     tool_call_id: str | None = None
     tool_calls: list[ToolCall] = Field(default_factory=list, max_length=16)
     reasoning_content: str | None = Field(default=None, max_length=200_000)
+    images: list[ImageInput] = Field(default_factory=list, max_length=4)
+
+    @model_validator(mode="after")
+    def image_role(self):
+        if self.images and self.role != "user":
+            raise ValueError("图片输入必须属于用户资料消息")
+        return self
 
 
 class ToolDefinition(StrictModel):
@@ -82,6 +94,8 @@ class Route(StrictModel):
     model: str = Field(min_length=1, max_length=200)
     prices: Prices
     parameters: dict[str, Any] = Field(default_factory=dict)
+    supports_images: bool = False
+    image_input_tokens: int = Field(default=8192, ge=1, le=100_000)
 
 
 class Endpoint(StrictModel):
@@ -114,6 +128,8 @@ class GatewaySettings(StrictModel):
     daily_limit_micro_usd: int = Field(default=1_000_000, ge=0)
     autonomous_daily_limit_micro_usd: int = Field(default=200_000, ge=0)
     autonomous_daily_call_limit: int = Field(default=100, ge=0, le=10000)
+    maintenance_daily_limit_micro_usd: int = Field(default=100_000, ge=0)
+    maintenance_daily_call_limit: int = Field(default=20, ge=0, le=10000)
     root_limit_micro_usd: int = Field(default=100_000, ge=0)
     root_call_limit: int = Field(default=12, ge=1, le=100)
     circuit_threshold: int = Field(default=3, ge=1, le=20)

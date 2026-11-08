@@ -87,7 +87,10 @@ def test_private_derivations_keep_boundary_and_group_memories_can_be_shared(kern
     assert derived["source_refs"] == private["source_refs"]
     assert kernel.memory.search(audience="group:friends") == []
     assert kernel.memory.search(audience="private:bob") == []
-    assert len(kernel.memory.search(audience="private:alice")) == 1
+    assert {row["id"] for row in kernel.memory.search(audience="private:alice")} == {
+        private["id"],
+        derived["id"],
+    }
     public = remember(
         kernel,
         event(kernel, clock, conversation="group:friends", kind="group", text="喜欢星空"),
@@ -239,7 +242,11 @@ def test_model_derivation_does_not_become_new_evidence_or_self_report(kernel, cl
     )
     assert derived["confidence"] == "inferred"
     assert derived["source_refs"] == item["source_refs"]
-    assert len(kernel.memory.search(audience="private:alice")) == 1
+    recalled = kernel.memory.search(audience="private:alice")
+    assert len(recalled) == 2
+    # 条目数不等于独立证据数；不同表述保留推断类型并共用同一个根来源。
+    assert {row["confidence"] for row in recalled} == {"inferred"}
+    assert len({ref for row in recalled for ref in row["source_refs"]}) == 1
     own = event(kernel, clock, sender="mkbot", text="我反复说这是真的")
     with pytest.raises(NotFound):
         remember(kernel, own)

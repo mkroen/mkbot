@@ -1,0 +1,253 @@
+"""内部聊天渠道：复用收件、协调器、活动与 Outbox，不另起模型循环。"""
+
+from __future__ import annotations
+
+import json
+from typing import TYPE_CHECKING
+from uuid import uuid4
+
+from pydantic import Field
+
+from mkbot.assets.service import MAX_IMAGES
+from mkbot.domain.errors import Conflict, ContextInvalidated, NotFound
+from mkbot.domain.models import InboundEvent, StrictModel
+from mkbot.runtime.clock import timestamp
+
+if TYPE_CHECKING:
+    from mkbot.runtime.kernel import Kernel
+
+
+class ChatMessage(StrictModel):
+    request_id: str = Field(min_length=1, max_length=80)
+    text: str = Field(default="", max_length=32_000)
+    asset_ids: list[str] = Field(default_factory=list, max_length=8)
+
+
+class ConversationEdit(StrictModel):
+    title: str = Field(min_length=1, max_length=100)
+    expected_version: int = Field(ge=1)
+
+
+class InternalChat:
+    def __init__(self, kernel: Kernel) -> None:
+        self.k, self.db, self.clock = kernel, kernel.db, kernel.clock
+
+    def create(self, title: str = "新对话") -> dict:
+        title = title.strip() or "新对话"
+        if len(title) > 100:
+            raise ValueError("会话名称最多 100 字符")
+        identifier, now = "internal:" + str(uuid4()), timestamp(self.clock.now())
+        with self.db.transaction() as tx:
+            tx.execute(
+                "INSERT INTO chat_conversations(id,title,created_at,updated_at) VALUES(?,?,?,?)",
+                (identifier, title, now, now),
+            )
+        return self.get(identifier)
+
+    def get(self, conversation_id: str) -> dict:
+        rows = self.db.rows("SELECT * FROM chat_conversations WHERE id=?", (conversation_id,))
+        if not rows:
+            raise NotFound("内部会话不存在")
+        return rows[0]
+
+    def list(self) -> list[dict]:
+        return self.db.rows(
+            "SELECT * FROM chat_conversations ORDER BY updated_at DESC,rowid DESC LIMIT 200"
+        )
+
+    def edit(self, conversation_id: str, edit: ConversationEdit) -> dict:
+        if not edit.title.strip():
+            raise ValueError("会话名称不能为空")
+        with self.db.transaction() as tx:
+            changed = tx.execute(
+                "UPDATE chat_conversations SET title=?,version=version+1,updated_at=? "
+                "WHERE id=? AND version=?",
+                (
+                    edit.title.strip(),
+                    timestamp(self.clock.now()),
+                    conversation_id,
+                    edit.expected_version,
+                ),
+            ).rowcount
+            if not changed:
+                raise Conflict("会话版本已变化，请刷新后重试")
+        return self.get(conversation_id)
+
+    def send(self, conversation_id: str, message: ChatMessage) -> dict:
+        self.get(conversation_id)
+        if not message.text.strip() and not message.asset_ids:
+            raise ValueError("请输入消息或选择附件")
+        if len(set(message.asset_ids)) != len(message.asset_ids):
+            raise ValueError("同一附件不能在一条消息中重复添加")
+        external_id = conversation_id + "/" + message.request_id
+        with self.db.transaction() as tx:
+            previous = tx.execute(
+                "SELECT id,payload FROM events WHERE source='internal-console' AND external_id=?",
+                (external_id,),
+            ).fetchone()
+            if previous:
+                payload = json.loads(previous["payload"])
+                if (
+                    payload["text"] != message.text
+                    or [x["id"] for x in payload["attachments"]] != message.asset_ids
+                ):
+                    raise Conflict("相同发送请求不能更改消息或附件")
+                return {"id": previous["id"], "duplicate": True}
+            assets = [self.k.assets.get(key, conversation_id) for key in message.asset_ids]
+            if any(item["source_ref"] for item in assets):
+                raise Conflict("附件已经用于其他消息，请重新上传")
+            if sum(item["vision"] for item in assets) > MAX_IMAGES:
+                raise ValueError("一条消息最多发送 4 张供模型读取的图片")
+            event = InboundEvent(
+                source="internal-console",
+                external_id=external_id,
+                conversation_id=conversation_id,
+                sender_id="operator",
+                directed=True,
+                text=message.text,
+                occurred_at=self.clock.now(),
+                attachments=[
+                    self.k.assets.describe(item["id"], conversation_id) for item in assets
+                ],
+            )
+            result = self.k.inbox.receive_in(tx, event)
+            tx.executemany(
+                "UPDATE assets SET source_ref=? WHERE id=?",
+                [("event:" + result["id"], item["id"]) for item in assets],
+            )
+            suggested = (
+                message.text.strip().splitlines() or [assets[0]["name"] if assets else "新对话"]
+            )[0][:40]
+            tx.execute(
+                "UPDATE chat_conversations SET "
+                "title=CASE WHEN title='新对话' THEN ? ELSE title END,"
+                "version=version+1,updated_at=? WHERE id=?",
+                (suggested, timestamp(self.clock.now()), conversation_id),
+            )
+        self.k.notify()
+        return result
+
+    def has_work(self) -> bool:
+        return bool(
+            self.db.rows(
+                "SELECT 1 FROM events e JOIN chat_conversations c ON c.id=e.conversation_id "
+                "JOIN inbox i ON i.event_id=e.id LEFT JOIN inbox_leases l ON l.event_id=e.id "
+                "WHERE l.event_id IS NULL AND i.status IN ('pending','deferred') "
+                "UNION ALL SELECT 1 FROM scheduler_jobs j JOIN activities a ON a.id=j.activity_id "
+                "JOIN chat_conversations c ON c.id=a.conversation_id "
+                "WHERE j.status IN ('ready','yielded','waiting') "
+                "UNION ALL SELECT 1 FROM deliveries d "
+                "JOIN chat_conversations c ON c.id=d.conversation_id "
+                "WHERE d.status='pending' LIMIT 1"
+            )
+        )
+
+    def deliver(self) -> None:
+        """本地投递只提交数据库状态；没有远端副作用，也无需另起投递 Worker。"""
+        state = self.k.lifecycle.state()
+        if state["paused"] or state["phase"] == "sleeping":
+            return
+        for row in self.db.rows(
+            "SELECT d.id FROM deliveries d JOIN chat_conversations c ON c.id=d.conversation_id "
+            "WHERE d.status='pending' ORDER BY d.created_at,d.rowid LIMIT 50"
+        ):
+            try:
+                self.k.outbox.deliver_local(row["id"])
+            except ContextInvalidated:
+                item = self.k.outbox.get(row["id"])
+                if item["activity_id"]:
+                    self.k.memory.invalidate_context(item["activity_id"], "本地投递前来源已失效")
+
+    def snapshot(self, conversation_id: str, *, limit: int = 100) -> dict:
+        conversation = self.get(conversation_id)
+        limit = max(1, min(limit, 500))
+        incoming = self.db.rows(
+            "SELECT e.id,e.payload,e.received_at,i.status,i.decision,i.reason,"
+            "(SELECT min(seq) FROM audit WHERE entity_id=e.id "
+            "AND event_type='inbox.received') AS seq "
+            "FROM events e JOIN inbox i ON i.event_id=e.id WHERE e.conversation_id=? "
+            "ORDER BY e.received_at DESC,e.rowid DESC LIMIT ?",
+            (conversation_id, limit),
+        )
+        messages = []
+        for row in incoming:
+            payload = json.loads(row["payload"])
+            messages.append(
+                {
+                    "id": "event:" + row["id"],
+                    "role": "user",
+                    "text": payload["text"],
+                    "attachments": payload["attachments"],
+                    "at": row["received_at"],
+                    "sequence": row["seq"] or 0,
+                    "status": row["status"],
+                    "decision": row["decision"],
+                    "reason": row["reason"],
+                }
+            )
+        for row in self.db.rows(
+            "SELECT d.*, (SELECT max(seq) FROM audit WHERE entity_id=d.id "
+            "AND event_type IN ('delivery.settled','delivery.local_sent')) AS seq "
+            "FROM deliveries d WHERE conversation_id=? AND status='sent' "
+            "ORDER BY sent_at DESC,rowid DESC LIMIT ?",
+            (conversation_id, limit),
+        ):
+            payload = json.loads(row["payload"])
+            messages.append(
+                {
+                    "id": "delivery:" + row["id"],
+                    "role": "assistant",
+                    "text": payload.get("text", "内容已从可用上下文中移除"),
+                    "attachments": payload.get("attachments", []),
+                    "at": row["sent_at"] or row["updated_at"],
+                    "sequence": row["seq"] or 0,
+                    "status": "sent",
+                    "activity_id": row["activity_id"],
+                }
+            )
+        activities = []
+        model_calls = self.k.models.calls(500)
+        for row in self.db.rows(
+            "SELECT a.*,j.status AS scheduler_status,j.reason FROM activities a "
+            "LEFT JOIN scheduler_jobs j ON j.activity_id=a.id WHERE a.conversation_id=? "
+            "AND a.kind NOT IN ('long_term_goal','memory_consolidation') ORDER BY "
+            "a.created_at DESC,a.rowid DESC LIMIT 30",
+            (conversation_id,),
+        ):
+            checkpoint = json.loads(row["checkpoint"]).get("agent", {})
+            activities.append(
+                {
+                    "id": row["id"],
+                    "status": row["status"],
+                    "scheduler_status": row["scheduler_status"],
+                    "reason": checkpoint.get("stopped_reason") or row["reason"],
+                    "pause_requested": bool(row["pause_requested"]),
+                    "steps": self.db.rows(
+                        "SELECT count(*) AS n FROM run_steps WHERE root_id=? AND step_key LIKE ?",
+                        (row["root_id"], row["id"] + ":%"),
+                    )[0]["n"],
+                    "trigger_event_ids": json.loads(row["trigger_event_ids"]),
+                    "model_calls": [
+                        call for call in model_calls if call["activity_id"] == row["id"]
+                    ],
+                    "tools": self.db.rows(
+                        "SELECT tool,status,started_at,finished_at FROM tool_calls "
+                        "WHERE activity_id=? "
+                        "ORDER BY started_at,rowid",
+                        (row["id"],),
+                    ),
+                }
+            )
+        model_settings = self.k.config.get("models")["content"]
+        routes = model_settings.get("roles", {}).get("planner", [])
+        return {
+            "conversation": conversation,
+            "character_name": str(self.k.config.get("persona")["content"].get("name") or "mkbot")[
+                :80
+            ],
+            "messages": sorted(messages, key=lambda item: (item["at"], item["sequence"]))[-limit:],
+            "activities": activities,
+            "state": self.k.lifecycle.state(),
+            "model": routes[0]["model"] if routes else None,
+            "supports_images": any(route.get("supports_images", False) for route in routes),
+        }

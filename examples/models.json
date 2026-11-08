@@ -11,6 +11,8 @@
       {
         "provider": "primary",
         "model": "YOUR_MODEL_ID",
+        "supports_images": false,
+        "image_input_tokens": 8192,
         "prices": {
           "input_usd_per_million": "1",
           "output_usd_per_million": "2"

@@ -18,6 +18,8 @@ class ActivityService:
         self.lifecycle, self.db, self.clock = lifecycle, lifecycle.db, lifecycle.clock
 
     def create(self, request: ActivityRequest) -> dict:
+        if request.kind == "memory_consolidation":
+            raise Conflict("记忆整理请通过整理入口创建")
         if request.kind == "long_term_goal":
             raise Conflict("长期目标请通过目标与计划入口创建")
         with self.db.transaction() as tx:
@@ -102,7 +104,8 @@ class ActivityService:
             if unresolved:
                 raise AdmissionDenied("旧工作尚未完成或核对，不能重跑活动")
             tx.execute(
-                "UPDATE activities SET status='running',version=version+1,updated_at=? WHERE id=?",
+                "UPDATE activities SET status='running',pause_requested=0,"
+                "version=version+1,updated_at=? WHERE id=?",
                 (now, activity_id),
             )
             audit(tx, "activity.claimed", activity_id, {}, now)
@@ -122,7 +125,7 @@ class ActivityService:
             audit(tx, "activity.checkpoint", activity_id, {"version": expected_version + 1}, now)
         return self.get(activity_id)
 
-    def transition(self, activity_id: str, status: str) -> dict:
+    def transition(self, activity_id: str, status: str, *, operator: bool = False) -> dict:
         if status not in ("paused", "waiting", "completed", "cancelled", "failed"):
             raise ValueError("不允许的活动状态转换")
         now = timestamp(self.clock.now())
@@ -135,6 +138,8 @@ class ActivityService:
                 if item["status"] == status:
                     return self.get(activity_id)
                 raise Conflict("已结束的活动不能重新改写状态")
+            if item["kind"] == "memory_consolidation" and status == "completed":
+                raise Conflict("记忆整理必须提交经过校验的结果，不能手动标记完成")
             unresolved = tx.execute(
                 "SELECT count(*) FROM work WHERE activity_id=? AND status IN ('running','unknown')",
                 (activity_id,),
@@ -145,7 +150,24 @@ class ActivityService:
                 "UPDATE activities SET status=?,version=version+1,updated_at=? WHERE id=?",
                 (status, now, activity_id),
             )
+            if operator and status in ("paused", "waiting"):
+                tx.execute(
+                    "UPDATE scheduler_jobs SET status='held',reason='操作者暂停活动',updated_at=? "
+                    "WHERE activity_id=? AND status!='done'",
+                    (now, activity_id),
+                )
+                tx.execute(
+                    "UPDATE run_guards SET paused_at=coalesce(paused_at,?) WHERE root_id=? "
+                    "AND NOT EXISTS (SELECT 1 FROM activities "
+                    "WHERE root_id=? AND status='running')",
+                    (now, item["root_id"], item["root_id"]),
+                )
             audit(tx, "activity.transition", activity_id, {"status": status}, now)
+            if status in ("completed", "cancelled", "failed"):
+                tx.execute(
+                    "UPDATE activity_context_refs SET historical=1 WHERE activity_id=?",
+                    (activity_id,),
+                )
             self.lifecycle.try_sleep(tx)
         return self.get(activity_id)
 

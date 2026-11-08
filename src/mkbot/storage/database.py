@@ -10,7 +10,7 @@ from typing import Any
 
 from mkbot.domain.errors import UnsupportedSchema
 
-SCHEMA_VERSION = 7
+SCHEMA_VERSION = 13
 
 SCHEMA = """
 CREATE TABLE characters (
@@ -266,6 +266,126 @@ CREATE INDEX relationship_memory ON relationship_changes(memory_id);
 """
 
 
+CHAT_SCHEMA = """
+CREATE TABLE chat_conversations (
+    id TEXT PRIMARY KEY, title TEXT NOT NULL, version INTEGER NOT NULL DEFAULT 1,
+    created_at TEXT NOT NULL, updated_at TEXT NOT NULL
+);
+CREATE TABLE assets (
+    id TEXT PRIMARY KEY, conversation_id TEXT NOT NULL, name TEXT NOT NULL,
+    mime TEXT NOT NULL, kind TEXT NOT NULL, size INTEGER NOT NULL,
+    sha256 TEXT NOT NULL, vision INTEGER NOT NULL DEFAULT 0,
+    source_ref TEXT, created_at TEXT NOT NULL
+);
+CREATE INDEX asset_conversation ON assets(conversation_id,created_at);
+CREATE INDEX audit_entity_event ON audit(entity_id,event_type,seq);
+ALTER TABLE activities ADD COLUMN pause_requested INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE deliveries ADD COLUMN sent_at TEXT;
+UPDATE deliveries SET sent_at=updated_at WHERE status='sent';
+"""
+
+
+CONSOLIDATION_SCHEMA = """
+CREATE TABLE memory_consolidation_sources (
+    source_ref TEXT PRIMARY KEY, audience TEXT NOT NULL,
+    source_activity_id TEXT, observed_at TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'pending', job_id TEXT,
+    blocked_revision INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX memory_consolidation_pending
+ON memory_consolidation_sources(status,audience,observed_at);
+CREATE TABLE memory_consolidation_jobs (
+    activity_id TEXT PRIMARY KEY REFERENCES activities(id), audience TEXT NOT NULL,
+    manual INTEGER NOT NULL DEFAULT 0, source_refs TEXT NOT NULL,
+    settings TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'ready', attempts INTEGER NOT NULL DEFAULT 0,
+    created_count INTEGER NOT NULL DEFAULT 0, duplicate_count INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL, updated_at TEXT NOT NULL
+);
+CREATE INDEX memory_consolidation_audience
+ON memory_consolidation_jobs(audience,status);
+CREATE UNIQUE INDEX memory_consolidation_active_audience
+ON memory_consolidation_jobs(audience)
+WHERE status NOT IN ('completed','cancelled','invalidated');
+CREATE TABLE memory_consolidation_outputs (
+    activity_id TEXT NOT NULL REFERENCES activities(id),
+    memory_id TEXT NOT NULL REFERENCES memories(id),
+    created INTEGER NOT NULL,
+    PRIMARY KEY(activity_id,memory_id)
+);
+"""
+
+
+SELF_CONTEXT_SCHEMA = """
+ALTER TABLE run_guards ADD COLUMN context_refreshes INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE tool_calls ADD COLUMN arguments TEXT;
+ALTER TABLE tool_calls ADD COLUMN effect TEXT;
+CREATE TABLE activity_context_refs (
+    activity_id TEXT NOT NULL REFERENCES activities(id),
+    source_activity_id TEXT NOT NULL REFERENCES activities(id),
+    source_version INTEGER NOT NULL,
+    historical INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY(activity_id,source_activity_id),
+    CHECK(activity_id != source_activity_id)
+);
+CREATE INDEX activity_context_source ON activity_context_refs(source_activity_id);
+"""
+
+
+BODY_SCHEMA = """
+CREATE TABLE body_state (
+    id TEXT PRIMARY KEY, state TEXT NOT NULL, edit_revision INTEGER NOT NULL DEFAULT 1
+);
+CREATE TABLE body_effects (
+    key TEXT PRIMARY KEY, kind TEXT NOT NULL, occurred_at TEXT NOT NULL,
+    energy_delta REAL NOT NULL, social_delta REAL NOT NULL,
+    unmeasured INTEGER NOT NULL DEFAULT 0, detail TEXT NOT NULL,
+    config_revision INTEGER NOT NULL
+);
+CREATE INDEX body_effects_time ON body_effects(occurred_at);
+"""
+
+
+AFFECT_SCHEMA = """
+CREATE TABLE affect_state (id TEXT PRIMARY KEY, edit_revision INTEGER NOT NULL);
+CREATE TABLE affect_changes (
+    id TEXT PRIMARY KEY, kind TEXT NOT NULL, memory_id TEXT NOT NULL REFERENCES memories(id),
+    memory_revision INTEGER NOT NULL, activity_id TEXT REFERENCES activities(id),
+    root_id TEXT UNIQUE, status TEXT NOT NULL, signal TEXT NOT NULL,
+    requested TEXT NOT NULL, manual_revision INTEGER NOT NULL,
+    valence REAL NOT NULL DEFAULT 0, tension REAL NOT NULL DEFAULT 0,
+    curiosity REAL NOT NULL DEFAULT 0, created_at TEXT NOT NULL, expires_at TEXT NOT NULL,
+    half_life_hours REAL NOT NULL, applied_at TEXT
+);
+CREATE TABLE affect_triggers (
+    source_ref TEXT PRIMARY KEY, change_id TEXT NOT NULL REFERENCES affect_changes(id)
+);
+CREATE INDEX affect_changes_time ON affect_changes(status,expires_at);
+"""
+
+
+MEMORY_REVIEW_SCHEMA = """
+ALTER TABLE memory_derivations ADD COLUMN kind TEXT NOT NULL DEFAULT 'content';
+CREATE INDEX memory_derivations_child ON memory_derivations(child_id,kind);
+CREATE TABLE memory_comparisons (
+    activity_id TEXT NOT NULL REFERENCES activities(id),
+    memory_id TEXT NOT NULL REFERENCES memories(id), revision INTEGER NOT NULL,
+    scope_only INTEGER NOT NULL, acknowledged_holds TEXT NOT NULL DEFAULT '[]',
+    PRIMARY KEY(activity_id,memory_id)
+);
+CREATE TABLE memory_reviews (
+    id TEXT PRIMARY KEY, activity_id TEXT REFERENCES activities(id),
+    candidate_id TEXT NOT NULL REFERENCES memories(id), candidate_revision INTEGER NOT NULL,
+    existing_id TEXT NOT NULL REFERENCES memories(id), existing_revision INTEGER NOT NULL,
+    relation TEXT NOT NULL, reason TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'pending',
+    revision INTEGER NOT NULL DEFAULT 1, created_at TEXT NOT NULL, resolved_at TEXT,
+    resolution_reason TEXT NOT NULL DEFAULT '', result_id TEXT REFERENCES memories(id)
+);
+CREATE INDEX memory_reviews_candidates ON memory_reviews(candidate_id,status);
+CREATE INDEX memory_reviews_existing ON memory_reviews(existing_id,status);
+"""
+
+
 def encode(value: Any) -> str:
     return json.dumps(value, ensure_ascii=False, separators=(",", ":"), sort_keys=True)
 
@@ -321,6 +441,36 @@ class Database:
         if version == 6:
             self.connection.executescript(
                 "BEGIN IMMEDIATE;\n" + RELATIONSHIP_SCHEMA + "\nPRAGMA user_version=7;\nCOMMIT;"
+            )
+            version = 7
+        if version == 7:
+            self.connection.executescript(
+                "BEGIN IMMEDIATE;\n" + CHAT_SCHEMA + "\nPRAGMA user_version=8;\nCOMMIT;"
+            )
+            version = 8
+        if version == 8:
+            self.connection.executescript(
+                "BEGIN IMMEDIATE;\n" + CONSOLIDATION_SCHEMA + "\nPRAGMA user_version=9;\nCOMMIT;"
+            )
+            version = 9
+        if version == 9:
+            self.connection.executescript(
+                "BEGIN IMMEDIATE;\n" + SELF_CONTEXT_SCHEMA + "\nPRAGMA user_version=10;\nCOMMIT;"
+            )
+            version = 10
+        if version == 10:
+            self.connection.executescript(
+                "BEGIN IMMEDIATE;\n" + BODY_SCHEMA + "\nPRAGMA user_version=11;\nCOMMIT;"
+            )
+            version = 11
+        if version == 11:
+            self.connection.executescript(
+                "BEGIN IMMEDIATE;\n" + AFFECT_SCHEMA + "\nPRAGMA user_version=12;\nCOMMIT;"
+            )
+            version = 12
+        if version == 12:
+            self.connection.executescript(
+                "BEGIN IMMEDIATE;\n" + MEMORY_REVIEW_SCHEMA + "\nPRAGMA user_version=13;\nCOMMIT;"
             )
 
     @contextmanager

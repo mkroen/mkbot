@@ -14,7 +14,12 @@ from pydantic import Field
 
 from mkbot import __version__
 from mkbot.accounting.statistics import overview
+from mkbot.api.chat import create_chat_router
+from mkbot.character.affect import AffectAdjustment, AffectSettings
+from mkbot.character.body import AwakeOverride, BodyAdjustment
 from mkbot.character.relationships import RelationshipEdit, RelationshipSettings
+from mkbot.character.rhythm import BodySettings
+from mkbot.character.self_context import SelfContextQuery, SelfContextSettings
 from mkbot.domain.errors import AdmissionDenied, Conflict, MkbotError, NotFound
 from mkbot.domain.models import (
     ActivityRequest,
@@ -23,12 +28,15 @@ from mkbot.domain.models import (
     SleepRequest,
     StrictModel,
 )
+from mkbot.memory.consolidation_contracts import ConsolidationRequest, ConsolidationSettings
 from mkbot.memory.contracts import ManualMemory, MemoryEdit, MemorySettings
+from mkbot.memory.review import ReviewReopen, ReviewRequest, ReviewResolution
 from mkbot.models.contracts import GatewaySettings
 from mkbot.runtime.agent import ExecutionSettings
 from mkbot.runtime.clock import Clock
 from mkbot.runtime.kernel import Kernel
 from mkbot.runtime.planning import ManualPlan, PlanEdit
+from mkbot.runtime.recovery import WorkResolution
 from mkbot.runtime.scheduling import SchedulerSettings
 
 
@@ -44,11 +52,6 @@ class ActivityTransition(StrictModel):
 class CheckpointUpdate(StrictModel):
     expected_version: int = Field(ge=1)
     data: dict[str, Any]
-
-
-class WorkResolution(StrictModel):
-    outcome: Literal["succeeded", "failed", "cancelled"]
-    detail: str = Field(min_length=1, max_length=1000)
 
 
 class DeliveryResolution(StrictModel):
@@ -81,6 +84,7 @@ class MemoryForget(StrictModel):
 def create_app(data_dir: Path, token: str, *, clock: Clock | None = None) -> FastAPI:
     if len(token) < 16:
         raise ValueError("管理令牌至少需要 16 个字符")
+    memory_replay_lock = asyncio.Lock()
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
@@ -110,6 +114,7 @@ def create_app(data_dir: Path, token: str, *, clock: Clock | None = None) -> Fas
 
     # 保持即时求值，FastAPI 的局部依赖类型不使用 postponed annotations。
     KernelDependency = Annotated[Kernel, Depends(kernel)]
+    app.include_router(create_chat_router(kernel))
 
     @app.exception_handler(MkbotError)
     async def domain_error(_: Request, exc: MkbotError):
@@ -130,7 +135,8 @@ def create_app(data_dir: Path, token: str, *, clock: Clock | None = None) -> Fas
         response.headers["Referrer-Policy"] = "no-referrer"
         response.headers["Content-Security-Policy"] = (
             "default-src 'self'; script-src 'self'; style-src 'self'; "
-            "img-src 'self' data:; frame-ancestors 'none'; base-uri 'self'; form-action "
+            "img-src 'self' data: blob:; media-src 'self' blob:; "
+            "frame-ancestors 'none'; base-uri 'self'; form-action "
             "'self'"
         )
         return response
@@ -251,6 +257,8 @@ def create_app(data_dir: Path, token: str, *, clock: Clock | None = None) -> Fas
 
     @app.post("/api/activities/{activity_id}/run")
     async def run_activity(activity_id: str, k: KernelDependency):
+        if k.activities.get(activity_id)["kind"] == k.consolidation.kind:
+            raise Conflict("请从记忆整理入口继续该批次")
         try:
             return await k.agent.run(activity_id)
         finally:
@@ -279,9 +287,96 @@ def create_app(data_dir: Path, token: str, *, clock: Clock | None = None) -> Fas
     async def search_memories(request: MemoryQuery, k: KernelDependency):
         return k.memory.search(**request.model_dump())
 
+    @app.post("/api/memory/replay")
+    async def memory_replay(k: KernelDependency):
+        from mkbot.memory.replay import load_suite, run_suite
+
+        if memory_replay_lock.locked():
+            raise Conflict("已有内置记忆回放正在运行，请等待本次结果")
+        async with memory_replay_lock:
+            worker = asyncio.create_task(
+                asyncio.to_thread(lambda: asyncio.run(run_suite(load_suite())))
+            )
+            try:
+                return await asyncio.shield(worker)
+            except asyncio.CancelledError:
+                await worker
+                raise
+
     @app.post("/api/memory/profile")
     async def memory_profile(request: ProfileQuery, k: KernelDependency):
         return k.memory.profile(request.subject, request.audience)
+
+    @app.get("/api/memory-reviews")
+    async def memory_reviews(
+        k: KernelDependency,
+        status: Literal["pending", "all"] = "pending",
+        offset: int = Query(default=0, ge=0),
+    ):
+        return k.memory_review.list(status, offset)
+
+    @app.post("/api/memory-reviews", status_code=201)
+    async def create_review(request: ReviewRequest, k: KernelDependency):
+        return k.memory_review.create(request)
+
+    @app.get("/api/memory-reviews/{review_id}")
+    async def memory_review(review_id: str, k: KernelDependency):
+        return k.memory_review.detail(review_id)
+
+    @app.post("/api/memory-reviews/{review_id}/resolve")
+    async def resolve_review(review_id: str, request: ReviewResolution, k: KernelDependency):
+        return k.memory_review.resolve(review_id, request)
+
+    @app.post("/api/memory-reviews/{review_id}/reopen")
+    async def reopen_review(review_id: str, request: ReviewReopen, k: KernelDependency):
+        return k.memory_review.reopen(review_id, request)
+
+    @app.get("/api/memory-consolidation")
+    async def consolidation(k: KernelDependency):
+        return k.consolidation.overview()
+
+    @app.post("/api/character/self-context")
+    async def self_context(request: SelfContextQuery, k: KernelDependency):
+        return k.self_context.inspect(request)
+
+    @app.get("/api/character/body")
+    async def body(k: KernelDependency):
+        return k.body.inspect() | {"runtime": await status(k)}
+
+    @app.get("/api/character/affect")
+    async def affect(
+        k: KernelDependency,
+        audience: str | None = Query(default=None, min_length=1, max_length=200),
+    ):
+        return k.affect.inspect(audience)
+
+    @app.post("/api/character/affect/adjust")
+    async def adjust_affect(request: AffectAdjustment, k: KernelDependency):
+        return k.affect.adjust(request)
+
+    @app.post("/api/character/body/adjust")
+    async def adjust_body(request: BodyAdjustment, k: KernelDependency):
+        return k.body.adjust(request)
+
+    @app.post("/api/character/body/keep-awake")
+    async def keep_awake(request: AwakeOverride, k: KernelDependency):
+        return k.body.keep_awake(request)
+
+    @app.post("/api/memory-consolidation", status_code=201)
+    async def request_consolidation(request: ConsolidationRequest, k: KernelDependency):
+        return k.consolidation.request(request.audience)
+
+    @app.get("/api/memory-consolidation/{activity_id}")
+    async def consolidation_detail(activity_id: str, k: KernelDependency):
+        return k.consolidation.detail(activity_id)
+
+    @app.post("/api/memory-consolidation/{activity_id}/retry")
+    async def retry_consolidation(activity_id: str, k: KernelDependency):
+        return k.consolidation.retry(activity_id)
+
+    @app.get("/api/memory-sources/{source_ref:path}")
+    async def memory_source(source_ref: str, k: KernelDependency):
+        return k.consolidation.source(source_ref)
 
     @app.get("/api/memory/{memory_id}")
     async def memory_detail(memory_id: str, k: KernelDependency):
@@ -317,7 +412,7 @@ def create_app(data_dir: Path, token: str, *, clock: Clock | None = None) -> Fas
     async def transition_activity(
         activity_id: str, request: ActivityTransition, k: KernelDependency
     ):
-        result = k.activities.transition(activity_id, request.status)
+        result = k.activities.transition(activity_id, request.status, operator=True)
         k.notify()
         return result
 
@@ -325,14 +420,13 @@ def create_app(data_dir: Path, token: str, *, clock: Clock | None = None) -> Fas
     async def checkpoint(activity_id: str, request: CheckpointUpdate, k: KernelDependency):
         return k.activities.checkpoint(activity_id, request.expected_version, request.data)
 
+    @app.get("/api/work/{work_id}")
+    async def inspect_work(work_id: str, k: KernelDependency):
+        return k.recovery.inspect(work_id)
+
     @app.post("/api/work/{work_id}/resolve")
     async def resolve_work(work_id: str, request: WorkResolution, k: KernelDependency):
-        rows = k.db.rows("SELECT status FROM work WHERE id=?", (work_id,))
-        if not rows or rows[0]["status"] != "unknown":
-            raise Conflict("只能核对状态未知的工作")
-        k.lifecycle.finish_work(work_id, request.outcome, detail=request.detail)
-        k.notify()
-        return {"ok": True}
+        return k.recovery.resolve(work_id, request)
 
     @app.get("/api/deliveries")
     async def deliveries(k: KernelDependency):
@@ -378,6 +472,18 @@ def create_app(data_dir: Path, token: str, *, clock: Clock | None = None) -> Fas
             request.content = RelationshipSettings.model_validate(request.content).model_dump(
                 mode="json"
             )
+        if name == "consolidation":
+            request.content = ConsolidationSettings.model_validate(request.content).model_dump(
+                mode="json"
+            )
+        if name == "self_context":
+            request.content = SelfContextSettings.model_validate(request.content).model_dump(
+                mode="json"
+            )
+        if name == "body":
+            request.content = BodySettings.model_validate(request.content).model_dump(mode="json")
+        if name == "affect":
+            request.content = AffectSettings.model_validate(request.content).model_dump(mode="json")
         result = k.config.put(name, request.content, request.expected_revision)
         k.notify()
         return result
