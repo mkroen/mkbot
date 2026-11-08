@@ -255,6 +255,9 @@ class AgentLoop:
                 (activity_id,),
             )
             tx.execute(
+                "UPDATE curiosity_selections SET historical=1 WHERE activity_id=?", (activity_id,)
+            )
+            tx.execute(
                 "UPDATE activity_decisions SET status='invalidated',payload='{}' "
                 "WHERE activity_id=? AND status='pending'",
                 (activity_id,),
@@ -341,6 +344,10 @@ class AgentLoop:
         self, activity: dict, state: dict, root: str, settings: ExecutionSettings, text: str
     ) -> dict:
         k, activity_id = self.kernel, activity["id"]
+        if activity["kind"] == "outreach":
+            decision = k.scheduler.decision(activity_id)
+            if not decision or decision["kind"] != "outreach":
+                return self._stop(activity_id, state, "主动联系需要明确的发送、暂缓或放弃决定")
         self._step(activity_id, root, f"{activity_id}:final", settings)
         if activity["kind"] == k.consolidation.kind:
             try:
@@ -354,7 +361,8 @@ class AgentLoop:
             delivery = k.outbox.enqueue(
                 action_key,
                 activity["conversation_id"],
-                k.plans.delivery_payload(activity_id, text),
+                k.outreach.payload(activity_id, text)
+                or k.plans.delivery_payload(activity_id, text),
                 activity_id=activity_id,
             )
             state["result"] = {"text": text, "delivery_id": delivery["id"]}
@@ -461,7 +469,7 @@ class AgentLoop:
                         key,
                         memory_settings.model_role if memory_settings else "planner",
                         [Message.model_validate(m) for m in state["messages"]],
-                        tools=[] if memory_job else k.plugins.definitions(),
+                        tools=[] if memory_job else k.plugins.definitions(activity["kind"]),
                         max_output_tokens=memory_settings.max_output_tokens
                         if memory_settings
                         else settings.max_output_tokens,

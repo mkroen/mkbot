@@ -172,6 +172,10 @@ class ActivityService:
                     "UPDATE activity_commitment_refs SET historical=1 WHERE activity_id=?",
                     (activity_id,),
                 )
+                tx.execute(
+                    "UPDATE curiosity_selections SET historical=1 WHERE activity_id=?",
+                    (activity_id,),
+                )
             self.lifecycle.try_sleep(tx)
         return self.get(activity_id)
 

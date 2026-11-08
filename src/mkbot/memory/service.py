@@ -539,6 +539,16 @@ class MemoryService:
         return found
 
     def _invalidate(self, tx, ids: set[str], reason: str) -> None:
+        for memory_id in ids:
+            tx.execute(
+                "UPDATE curiosity_updates SET note='',attempt_step='',conditions='{}' "
+                "WHERE memory_id=?",
+                (memory_id,),
+            )
+            tx.execute(
+                "UPDATE curiosity_questions SET revision=revision+1 WHERE resolution_memory_id=?",
+                (memory_id,),
+            )
         if self.on_invalidate:
             self.on_invalidate(tx, ids)
         affected = set()
@@ -595,6 +605,24 @@ class MemoryService:
                     affected.add(row[0])
                     pending.append(row[0])
         for activity_id in affected:
+            tx.execute(
+                "UPDATE curiosity_questions SET reason='',persona_interest='',basis_refs='[]',"
+                "revision=revision+1 WHERE plan_id=?",
+                (activity_id,),
+            )
+            tx.execute(
+                "UPDATE curiosity_updates SET note='',attempt_step='',conditions='{}',"
+                "status=CASE WHEN status='pending' THE"
+                "N 'discarded' "
+                "ELSE status END WHERE activity_id=? OR question_id=?",
+                (activity_id, activity_id),
+            )
+            tx.execute(
+                "UPDATE outreach_requests SET rationale='',decision_reason='',status='invalidated',"
+                "last_reason='引用资料已失效',revision=revision+1 "
+                "WHERE activity_id=? OR creator_id=?",
+                (activity_id, activity_id),
+            )
             self._redact_commitment_feedback(tx, plan_id=activity_id)
             tx.execute(
                 "INSERT OR REPLACE INTO context_invalidations VALUES(?,?,?)",
@@ -1048,6 +1076,8 @@ class MemoryService:
         *,
         activity_versions: bool = True,
     ) -> None:
+        if getattr(self, "outreach_validator", None):
+            self.outreach_validator(tx, activity_id, versions=activity_versions)
         if tx.execute(
             "WITH RECURSIVE lineage(id) AS (SELECT ? UNION SELECT a.parent_id FROM activities a "
             "JOIN lineage l ON a.id=l.id WHERE a.parent_id IS NOT NULL) "
@@ -1097,6 +1127,13 @@ class MemoryService:
                 ):
                     raise StaleActivityContext(activity_id)
         if activity_versions:
+            if tx.execute(
+                "SELECT 1 FROM curiosity_selections s JOIN curiosity_questions q ON q.plan_"
+                "id=s.question_id "
+                "WHERE s.activity_id=? AND s.historical=0 AND s.revision!=q.revision LIMIT 1",
+                (activity_id,),
+            ).fetchone():
+                raise StaleActivityContext(activity_id)
             if tx.execute(
                 "SELECT 1 FROM activity_commitment_refs r JOIN activity_plans p "
                 "ON p.activity_id=r.plan_id "
@@ -1196,6 +1233,12 @@ class MemoryService:
             "INSERT OR IGNORE INTO activity_commitment_refs "
             "SELECT ?,plan_id,terms_revision,feedback_revision,1 FROM activity_commitment_refs "
             "WHERE activity_id=? AND plan_id!=?",
+            (target_id, source_id, target_id),
+        )
+
+        tx.execute(
+            "INSERT OR IGNORE INTO curiosity_selections SELECT ?,question_id,revision,1 "
+            "FROM curiosity_selections WHERE activity_id=? AND question_id!=?",
             (target_id, source_id, target_id),
         )
 

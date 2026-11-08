@@ -9,7 +9,7 @@ from uuid import uuid4
 from pydantic import Field
 
 from mkbot.assets.service import MAX_IMAGES
-from mkbot.domain.errors import Conflict, ContextInvalidated, NotFound
+from mkbot.domain.errors import AdmissionDenied, Conflict, ContextInvalidated, NotFound
 from mkbot.domain.models import InboundEvent, StrictModel
 from mkbot.runtime.clock import timestamp
 
@@ -153,6 +153,9 @@ class InternalChat:
         ):
             try:
                 self.k.outbox.deliver_local(row["id"])
+            except AdmissionDenied:
+                # 主动联系可能等待安静时段或发送额度；保留同一草稿。
+                continue
             except ContextInvalidated:
                 item = self.k.outbox.get(row["id"])
                 if item["activity_id"]:

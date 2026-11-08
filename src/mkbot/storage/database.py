@@ -10,7 +10,7 @@ from typing import Any
 
 from mkbot.domain.errors import UnsupportedSchema
 
-SCHEMA_VERSION = 17
+SCHEMA_VERSION = 19
 
 SCHEMA = """
 CREATE TABLE characters (
@@ -515,6 +515,72 @@ CREATE INDEX commitments_person ON activity_plans(beneficiary_id);
 """
 
 
+OUTREACH_SCHEMA = """
+CREATE TABLE outreach_targets (
+    conversation_id TEXT PRIMARY KEY REFERENCES chat_conversations(id),
+    revision INTEGER NOT NULL DEFAULT 1, policy TEXT NOT NULL, updated_at TEXT NOT NULL
+);
+CREATE TABLE outreach_requests (
+    id TEXT PRIMARY KEY, conversation_id TEXT NOT NULL REFERENCES outreach_targets(conversation_id),
+    root_id TEXT NOT NULL REFERENCES activities(id), creator_id TEXT REFERENCES activities(id),
+    request_key TEXT NOT NULL UNIQUE, request_fingerprint TEXT NOT NULL,
+    kind TEXT NOT NULL, memories TEXT NOT NULL, content_key TEXT NOT NULL,
+    rationale TEXT NOT NULL, decision_reason TEXT NOT NULL DEFAULT '',
+    status TEXT NOT NULL DEFAULT 'waiting', revision INTEGER NOT NULL DEFAULT 1,
+    activity_id TEXT NOT NULL REFERENCES activities(id), reviews INTEGER NOT NULL DEFAULT 1,
+    not_before TEXT NOT NULL, expires_at TEXT NOT NULL, delivery_id TEXT REFERENCES deliveries(id),
+    last_reason TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL, updated_at TEXT NOT NULL
+);
+CREATE TABLE outreach_runs (
+    activity_id TEXT PRIMARY KEY REFERENCES activities(id),
+    request_id TEXT NOT NULL REFERENCES outreach_requests(id),
+    target_revision INTEGER, event_sequence INTEGER, applied INTEGER NOT NULL DEFAULT 0
+);
+CREATE TABLE outreach_seen_targets (
+    activity_id TEXT NOT NULL REFERENCES activities(id),
+    conversation_id TEXT NOT NULL REFERENCES outreach_targets(conversation_id),
+    target_revision INTEGER NOT NULL, PRIMARY KEY(activity_id,conversation_id)
+);
+CREATE INDEX outreach_due ON outreach_requests(status,not_before);
+CREATE INDEX outreach_content ON outreach_requests(content_key,created_at);
+"""
+
+
+CURIOSITY_SCHEMA = """
+CREATE TABLE curiosity_questions (
+    plan_id TEXT PRIMARY KEY REFERENCES activity_plans(activity_id),
+    revision INTEGER NOT NULL DEFAULT 1, question_key TEXT NOT NULL,
+    reason TEXT NOT NULL, interest_id TEXT REFERENCES memories(id), interest_revision INTEGER,
+    basis_kind TEXT NOT NULL, basis_refs TEXT NOT NULL DEFAULT '[]',
+    persona_interest TEXT NOT NULL DEFAULT '', persona_revision INTEGER,
+    parent_question_id TEXT REFERENCES curiosity_questions(plan_id),
+    resolution_memory_id TEXT REFERENCES memories(id), resolution_memory_revision INTEGER,
+    created_at TEXT NOT NULL, updated_at TEXT NOT NULL
+);
+CREATE INDEX curiosity_question_key ON curiosity_questions(question_key);
+CREATE TABLE curiosity_open_keys (
+    request_key TEXT PRIMARY KEY, fingerprint TEXT NOT NULL,
+    question_id TEXT NOT NULL REFERENCES curiosity_questions(plan_id)
+);
+CREATE TABLE curiosity_updates (
+    id TEXT PRIMARY KEY, question_id TEXT NOT NULL REFERENCES curiosity_questions(plan_id),
+    activity_id TEXT REFERENCES activities(id), request_key TEXT NOT NULL UNIQUE,
+    fingerprint TEXT NOT NULL, question_revision INTEGER NOT NULL,
+    kind TEXT NOT NULL, note TEXT NOT NULL DEFAULT '',
+    attempt_step TEXT NOT NULL DEFAULT '', conditions TEXT NOT NULL DEFAULT '{}',
+    memory_id TEXT REFERENCES memories(id), memory_revision INTEGER,
+    resolves INTEGER NOT NULL DEFAULT 0, status TEXT NOT NULL,
+    origin TEXT NOT NULL, created_at TEXT NOT NULL, applied_at TEXT
+);
+CREATE TABLE curiosity_selections (
+    activity_id TEXT NOT NULL REFERENCES activities(id),
+    question_id TEXT NOT NULL REFERENCES curiosity_questions(plan_id),
+    revision INTEGER NOT NULL, historical INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY(activity_id,question_id)
+);
+"""
+
+
 def encode(value: Any) -> str:
     return json.dumps(value, ensure_ascii=False, separators=(",", ":"), sort_keys=True)
 
@@ -620,6 +686,16 @@ class Database:
         if version == 16:
             self.connection.executescript(
                 "BEGIN IMMEDIATE;\n" + COMMITMENT_SCHEMA + "\nPRAGMA user_version=17;\nCOMMIT;"
+            )
+            version = 17
+        if version == 17:
+            self.connection.executescript(
+                "BEGIN IMMEDIATE;\n" + OUTREACH_SCHEMA + "\nPRAGMA user_version=18;\nCOMMIT;"
+            )
+            version = 18
+        if version == 18:
+            self.connection.executescript(
+                "BEGIN IMMEDIATE;\n" + CURIOSITY_SCHEMA + "\nPRAGMA user_version=19;\nCOMMIT;"
             )
 
     @contextmanager

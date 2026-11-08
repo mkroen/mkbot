@@ -6,7 +6,33 @@ from mkbot.runtime.clock import ManualClock
 from mkbot.runtime.kernel import Kernel
 
 
+def restore_v18_curiosity_schema(connection):
+    assert connection.execute("SELECT count(*) FROM curiosity_questions").fetchone()[0] == 0
+    for table in (
+        "curiosity_selections",
+        "curiosity_updates",
+        "curiosity_open_keys",
+        "curiosity_questions",
+    ):
+        connection.execute(f"DROP TABLE {table}")
+    connection.execute("DELETE FROM config_revisions WHERE name='curiosity'")
+
+
+def restore_v17_outreach_schema(connection):
+    restore_v18_curiosity_schema(connection)
+    assert connection.execute("SELECT count(*) FROM outreach_requests").fetchone()[0] == 0
+    for table in (
+        "outreach_seen_targets",
+        "outreach_runs",
+        "outreach_requests",
+        "outreach_targets",
+    ):
+        connection.execute(f"DROP TABLE {table}")
+    connection.execute("DELETE FROM config_revisions WHERE name='outreach'")
+
+
 def restore_v16_commitment_schema(connection):
+    restore_v17_outreach_schema(connection)
     assert connection.execute("SELECT count(*) FROM commitment_feedback").fetchone()[0] == 0
     for table in ("activity_commitment_refs", "commitment_followups", "commitment_feedback"):
         connection.execute(f"DROP TABLE {table}")

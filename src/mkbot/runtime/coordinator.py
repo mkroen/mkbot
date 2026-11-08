@@ -348,6 +348,8 @@ class Coordinator:
                 if decision and decision["kind"] == "plan_change"
                 else None,
             )
+            self.k.outreach.finish_in(tx, activity_id)
+            self.k.curiosity.finish_in(tx, activity_id)
             if jobs and jobs[0]["lane"] == "chat":
                 ids = [
                     row[0]
@@ -422,6 +424,7 @@ class Coordinator:
         self._finish_waking()
 
     def _reconcile(self) -> None:
+        self.k.curiosity.reconcile()
         self.k.consolidation.reconcile()
         self.k.relationships.reconcile()
         self.k.affect.reconcile()
@@ -486,6 +489,7 @@ class Coordinator:
                 and (
                     (row["lane"] == "plan" and settings.run_plans)
                     or (row["lane"] == "idle" and settings.autonomous_enabled)
+                    or (row["lane"] == "outreach" and self.k.outreach.allowed(row["activity_id"]))
                 )
             )
             or (
@@ -508,7 +512,7 @@ class Coordinator:
             tx.execute(
                 "INSERT OR IGNORE INTO scheduler_jobs SELECT "
                 "a.id,'plan','ready','已有计划到期',?,? "
-                "FROM activities a WHERE a.status='queued' AND a.kind!='chat' "
+                "FROM activities a WHERE a.status='queued' AND a.kind NOT IN ('chat','outreach') "
                 "AND (a.due_at IS NULL OR a.due_at<=?)",
                 (now, now, now),
             )
@@ -526,6 +530,7 @@ class Coordinator:
         return not self.db.rows(
             "SELECT 1 FROM scheduler_jobs WHERE status IN "
             "('held','waiting','ready','yielded','running') "
+            "AND lane!='outreach' "
             "AND (lane!='memory' OR (status!='held' AND EXISTS "
             "(SELECT 1 FROM memory_consolidation_jobs m "
             "WHERE m.activity_id=scheduler_jobs.activity_id "
@@ -591,12 +596,13 @@ class Coordinator:
         body_due = self.k.body.next_at()
         change_due = self.k.plans.changes.next_at()
         commitment_due = self.k.commitments.next_at()
+        outreach_due = self.k.outreach.next_at()
         if (
             not settings.enabled
             and not self.k.chat.has_work()
             and not self.k.consolidation.has_work()
         ) or phase["phase"] == "winding_down":
-            dates = [date for date in (body_due, change_due, commitment_due) if date]
+            dates = [date for date in (body_due, change_due, commitment_due, outreach_due) if date]
             return min(dates) if dates and phase["phase"] != "winding_down" else None
         now = self.clock.now()
         due = [body_due] if body_due else []
@@ -604,6 +610,8 @@ class Coordinator:
             due.append(change_due)
         if commitment_due:
             due.append(commitment_due)
+        if outreach_due:
+            due.append(outreach_due)
         candidates = self._candidates(runnable_only=True)
         if settings.chat_enabled or self.k.chat.has_work():
             due.extend(row["ready_at"] for row in candidates)
@@ -633,7 +641,8 @@ class Coordinator:
             future = self.db.rows(
                 "SELECT min(coalesce(a.due_at,?)) AS due FROM activities a "
                 "LEFT JOIN scheduler_jobs j ON j.activity_id=a.id "
-                "WHERE a.status='queued' AND a.kind!='chat' AND j.activity_id IS NULL",
+                "WHERE a.status='queued' AND a.kind NOT IN ('chat','outreach') AND "
+                "j.activity_id IS NULL",
                 (timestamp(now),),
             )[0]["due"]
             if future:
@@ -695,6 +704,12 @@ class Coordinator:
         )
         tx.execute("UPDATE activities SET pause_requested=0 WHERE id=?", (activity_id,))
         tx.execute(
+            "UPDATE outreach_requests SET status='reviewing',revision=revision+1 WHERE "
+            "activity_id=? "
+            "AND status='held' AND delivery_id IS NULL",
+            (activity_id,),
+        )
+        tx.execute(
             "UPDATE scheduler_jobs SET status='ready',reason='操作者请求继续',updated_at=? "
             "WHERE activity_id=?",
             (timestamp(self.clock.now()), activity_id),
@@ -729,6 +744,7 @@ class Coordinator:
             self.busy = False
 
     async def _step(self) -> dict:
+        self.k.outreach.tick()
         self.k.chat.deliver()
         self.k.lifecycle.tick()
         phase = self.k.lifecycle.state()
@@ -772,6 +788,7 @@ class Coordinator:
             return {"status": "waiting", "next_at": self.next_at()}
         if settings.enabled:
             self._adopt_plans()
+            self.k.outreach.dispatch_due()
         self.k.consolidation.dispatch_due()
         jobs = self._ready_jobs()
         chats = [row for row in jobs if row["lane"] == "chat"]
@@ -832,6 +849,8 @@ class Coordinator:
                 return "shutdown"
             if self.k.lifecycle.state()["paused"]:
                 return "operator_pause"
+            if job["lane"] == "outreach" and not self.k.outreach.allowed(selected):
+                return "new_messages"
             if job["lane"] == "memory" and not self.k.consolidation.allowed(selected):
                 return "activity_pause"
             if not self.settings().enabled and not internal and job["lane"] != "memory":

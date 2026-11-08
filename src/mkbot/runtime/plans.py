@@ -102,7 +102,12 @@ class PlanService:
         return self.get(plan_id)
 
     def create(
-        self, request: PlanProposal, *, activity_id: str | None = None, key: str | None = None
+        self,
+        request: PlanProposal,
+        *,
+        activity_id: str | None = None,
+        key: str | None = None,
+        on_create=None,
     ) -> dict:
         settings = self.settings()
         is_promise = isinstance(request, PlanPromise)
@@ -215,6 +220,8 @@ class PlanService:
                 self.k.scheduler._store_decision_in(
                     tx, activity_id, "promise", {"text": text, "plan_id": plan_id}
                 )
+            if on_create:
+                on_create(tx, plan_id)
             audit(
                 tx,
                 "plan.created",
@@ -225,7 +232,7 @@ class PlanService:
         self.k.notify()
         return self.get(plan_id)
 
-    def edit(self, plan_id: str, request: PlanEdit) -> dict:
+    def edit(self, plan_id: str, request: PlanEdit, *, on_edit=None) -> dict:
         self.reconcile()
         now = timestamp(self.clock.now())
         with self.db.transaction() as tx:
@@ -236,6 +243,13 @@ class PlanService:
                 self._validate_due(request.due_at, model=False)
             if item["status"] in ("completed", "cancelled", "failed"):
                 raise Conflict("已结束目标不能重新开启")
+            if (
+                request.goal != item["goal"]
+                and tx.execute(
+                    "SELECT 1 FROM curiosity_questions WHERE plan_id=?", (plan_id,)
+                ).fetchone()
+            ):
+                raise Conflict("探索问题不能通过改名替换；请保留原记录并登记新的问题")
             if tx.execute(
                 "SELECT 1 FROM plan_runs WHERE plan_id=? AND applied=0", (plan_id,)
             ).fetchone():
@@ -336,6 +350,8 @@ class PlanService:
                     plan_id,
                 ),
             )
+            if on_edit:
+                on_edit(tx, plan_id)
             audit(tx, "plan.edited", plan_id, {"status": request.status}, now)
         self.k.notify()
         return self.get(plan_id)
@@ -405,6 +421,15 @@ class PlanService:
                     if d["snapshot_version"] is not None and not d["blocker"]
                 ][:3]
                 entry = result[-1]
+                question = tx.execute(
+                    "SELECT revision FROM curiosity_questions WHERE plan_id=?", (row["id"],)
+                ).fetchone()
+                if question:
+                    entry["curiosity"] = {
+                        "question_id": row["id"],
+                        "revision": question[0],
+                        "finish_with": "curiosity__record",
+                    }
                 entry["changes"] = self.changes.context_in(tx, row["id"])
                 entry["execution_budget"] = self.k.root_budgets.runtime(row["id"])
                 entry["prerequisites_omitted"] = len(details["dependencies"]) > len(
@@ -550,7 +575,7 @@ class PlanService:
                     tx, "plan.dispatched", row["id"], {"activity_id": child, "run": runs + 1}, now
                 )
 
-    def choose(self, activity_id: str, outcome: PlanOutcome) -> dict:
+    def choose(self, activity_id: str, outcome: PlanOutcome, *, on_choose=None) -> dict:
         self._validate_due(outcome.due_at, model=True)
         self.k.assert_context(activity_id)
         with self.db.transaction() as tx:
@@ -572,6 +597,13 @@ class PlanService:
                 raise Conflict("内部目标没有可以发送进展的会话")
             self.followup.record_evidence_in(tx, plan_id, activity_id, outcome.evidence_refs)
             if outcome.decision == "completed":
+                if (
+                    not on_choose
+                    and tx.execute(
+                        "SELECT 1 FROM curiosity_questions WHERE plan_id=?", (plan_id,)
+                    ).fetchone()
+                ):
+                    raise Conflict("探索问题请使用 curiosity__record 保存有来源的收获后结束")
                 if "evidence" in plan["completion_mode"] and not any(
                     e["valid"] for e in self.followup.evidence_summary_in(tx, plan_id)
                 ):
@@ -588,6 +620,8 @@ class PlanService:
                 raise Conflict(
                     "承诺将在截止时间后跟进，需要同时告知对方实际进度；截止时间不会自动改写"
                 )
+            if on_choose:
+                on_choose(tx, plan_id)
             self.k.scheduler._store_decision_in(
                 tx, activity_id, "plan", outcome.model_dump(mode="json")
             )

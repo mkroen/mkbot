@@ -23,6 +23,12 @@ from mkbot.accounting.statistics import overview
 from mkbot.api.chat import create_chat_router
 from mkbot.character.affect import AffectAdjustment, AffectSettings
 from mkbot.character.body import AwakeOverride, BodyAdjustment
+from mkbot.character.curiosity_contracts import (
+    CuriositySettings,
+    ManualLearning,
+    ManualQuestion,
+    QuestionControl,
+)
 from mkbot.character.relationships import RelationshipEdit, RelationshipSettings
 from mkbot.character.rhythm import BodySettings
 from mkbot.character.self_context import SelfContextQuery, SelfContextSettings
@@ -42,6 +48,12 @@ from mkbot.runtime.agent import ExecutionSettings
 from mkbot.runtime.clock import Clock
 from mkbot.runtime.commitment_contracts import CommitmentFeedback, ManualCommitmentFollowup
 from mkbot.runtime.kernel import Kernel
+from mkbot.runtime.outreach_contracts import (
+    ContactPolicy,
+    ManualOutreach,
+    OutreachControl,
+    OutreachSettings,
+)
 from mkbot.runtime.plan_change_contracts import (
     ManualPlanChange,
     PlanChangeResponse,
@@ -314,6 +326,75 @@ def create_app(data_dir: Path, token: str, *, clock: Clock | None = None) -> Fas
     async def plugins(k: KernelDependency):
         return k.plugins.catalog()
 
+    @app.get("/api/curiosity")
+    async def curiosity(k: KernelDependency, audience: str | None = None):
+        k.curiosity.reconcile()
+        return {
+            "questions": k.curiosity.list(audience),
+            "config": k.config.get("curiosity"),
+            "persona": k.config.get("persona"),
+        }
+
+    @app.post("/api/curiosity", status_code=201)
+    async def open_question(request: ManualQuestion, k: KernelDependency):
+        return k.curiosity.open(request)
+
+    @app.get("/api/curiosity-resources")
+    async def curiosity_resources(k: KernelDependency, audience: str = "@self"):
+        return [
+            k.memory.context_item(row)
+            for row in k.memory.search(
+                audience=audience, subjects=["self"], limit=50, max_chars=30000
+            )
+        ]
+
+    @app.get("/api/curiosity/{question_id}")
+    async def question(question_id: str, k: KernelDependency):
+        return k.curiosity.get(question_id)
+
+    @app.post("/api/curiosity/{question_id}/record")
+    async def record_learning(question_id: str, request: ManualLearning, k: KernelDependency):
+        return k.curiosity.attach_memory(question_id, request)
+
+    @app.post("/api/curiosity/{question_id}/control")
+    async def control_question(question_id: str, request: QuestionControl, k: KernelDependency):
+        return k.curiosity.control(question_id, request)
+
+    @app.get("/api/outreach")
+    async def outreach(k: KernelDependency):
+        k.outreach.tick()
+        return {
+            "targets": k.outreach.targets(),
+            "requests": k.outreach.list(),
+            "config": k.config.get("outreach"),
+        }
+
+    @app.put("/api/outreach/targets/{conversation_id:path}")
+    async def outreach_target(conversation_id: str, request: ContactPolicy, k: KernelDependency):
+        return k.outreach.edit_target(conversation_id, request)
+
+    @app.get("/api/outreach/sources")
+    async def outreach_sources(conversation_id: str, k: KernelDependency, query: str = ""):
+        k.chat.get(conversation_id)
+        return [
+            k.memory.context_item(row)
+            for row in k.memory.search(
+                audience=conversation_id, query=query, limit=50, max_chars=30000
+            )
+        ]
+
+    @app.post("/api/outreach", status_code=201)
+    async def propose_outreach(request: ManualOutreach, k: KernelDependency):
+        return k.outreach.propose(request)
+
+    @app.post("/api/outreach/{request_id}/cancel")
+    async def cancel_outreach(request_id: str, request: OutreachControl, k: KernelDependency):
+        return k.outreach.cancel(request_id, request)
+
+    @app.post("/api/outreach/{request_id}/retry")
+    async def retry_outreach(request_id: str, request: OutreachControl, k: KernelDependency):
+        return k.outreach.retry(request_id, request)
+
     @app.get("/api/memory")
     async def memories(
         k: KernelDependency,
@@ -518,6 +599,14 @@ def create_app(data_dir: Path, token: str, *, clock: Clock | None = None) -> Fas
             )
         if name == "relationships":
             request.content = RelationshipSettings.model_validate(request.content).model_dump(
+                mode="json"
+            )
+        if name == "curiosity":
+            request.content = CuriositySettings.model_validate(request.content).model_dump(
+                mode="json"
+            )
+        if name == "outreach":
+            request.content = OutreachSettings.model_validate(request.content).model_dump(
                 mode="json"
             )
         if name == "consolidation":

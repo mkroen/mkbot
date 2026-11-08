@@ -48,6 +48,7 @@ class ContextBuilder:
         if not trusted_chat_template:
             with k.db.transaction() as tx:
                 k.memory.select_activity_scope_in(tx, activity["id"], activity["id"])
+        contact = k.outreach.context(activity["id"])
         persona = k.config.get("persona")
         system = (
             "你根据当前目标和会话选择行动，可以使用已列出的能力。"
@@ -81,10 +82,33 @@ class ContextBuilder:
                 content="运行状态资料：\n" + encode(self.runtime_state(activity)),
             )
         )
+        if contact:
+            messages.append(
+                Message(role="user", content="主动联系的目标会话资料：\n" + encode(contact))
+            )
+            relationships = k.relationships.context(activity["id"], [contact["recipient_id"]])
+            messages.append(
+                Message(role="user", content="当前受众的人物资料：\n" + encode(relationships))
+            )
+        else:
+            targets = k.outreach.catalog(activity["id"])
+            if targets:
+                messages.append(
+                    Message(
+                        role="user",
+                        content="outreach_targets（允许提出候选，不代表应该联系）：\n"
+                        + encode(targets),
+                    )
+                )
         plans = k.plans.context(activity["id"])
         if plans:
             messages.append(
                 Message(role="user", content="当前受众可用的目标与进度资料：\n" + encode(plans))
+            )
+        questions = k.curiosity.context(activity["id"])
+        if questions:
+            messages.append(
+                Message(role="user", content="当前受众可用的兴趣与问题：\n" + encode(questions))
             )
         own_context = k.self_context.for_activity(activity)
         own_memories = own_context["memories"] if own_context else []

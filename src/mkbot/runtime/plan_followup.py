@@ -160,6 +160,9 @@ class PlanFollowup:
     def blockers_in(self, tx, plan_id):
         item = tx.execute("SELECT * FROM activity_plans WHERE activity_id=?", (plan_id,)).fetchone()
         reasons = [d["blocker"] for d in self.dependencies_in(tx, plan_id) if d["blocker"]]
+        question_blocker = self.k.curiosity.blocker_in(tx, plan_id)
+        if question_blocker:
+            reasons.append(question_blocker)
         feedback_blocker = self.k.commitments.blocker_in(tx, plan_id)
         if feedback_blocker:
             reasons.append(feedback_blocker)

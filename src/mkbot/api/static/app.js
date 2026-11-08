@@ -8,6 +8,8 @@ import { createPlanFollowup } from "./plan-followup.mjs";
 import { createPlanChanges } from "./plan-changes.mjs";
 import { createRootBudgets } from "./root-budgets.mjs";
 import { createCommitments } from "./commitments.mjs";
+import { createOutreach } from "./outreach.mjs";
+import { createCuriosity } from "./curiosity.mjs";
 const $ = (id) => document.getElementById(id);
 let token = sessionStorage.getItem("mkbot-token") || "";
 let revision = 0;
@@ -46,6 +48,8 @@ const titles = {
   consolidation: "记忆整理",
   reviews: "记忆核对",
   people: "人物关系",
+  outreach: "主动联系",
+  curiosity: "兴趣与问题",
   models: "模型与路由",
   plugins: "能力插件",
   usage: "资源额度",
@@ -952,6 +956,8 @@ const rootBudgets = createRootBudgets({
   },
 });
 const loaders = {
+  curiosity: () => curiosity.enter(),
+  outreach: () => outreach.enter(),
   chat: () => chat.enter(),
   consolidation: () => consolidation.enter(),
   reviews: () => memoryReview.enter(),
@@ -971,6 +977,22 @@ const loaders = {
   usage,
   audit,
 };
+const outreach = createOutreach({ api, action, notice, navigate, when });
+const curiosity = createCuriosity({
+  api,
+  action,
+  notice,
+  navigate,
+  when,
+  openPlan: async (id, edit) => {
+    await navigate("plans");
+    if (edit) planEditor(await api(`plans/${id}`));
+    else
+      document
+        .querySelector(`[data-plan-card="${CSS.escape(id)}"]`)
+        ?.scrollIntoView({ behavior: "smooth", block: "start" });
+  },
+});
 async function loadView() {
   await loaders[currentView]();
   $("updated").textContent =

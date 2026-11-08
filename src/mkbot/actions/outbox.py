@@ -27,6 +27,8 @@ class Outbox:
         self.context_validator = None
         self.context_provider = None
         self.on_sent = None
+        self.before_send = None
+        self.on_queued_in = None
 
     @staticmethod
     def _check_audience(tx, activity_id: str | None, conversation_id: str) -> None:
@@ -91,6 +93,8 @@ class Outbox:
             ),
         )
         audit(tx, "delivery.queued", delivery_id, {"action_key": action_key}, now)
+        if self.on_queued_in:
+            self.on_queued_in(tx, delivery_id)
         return delivery_id
 
     def get(self, delivery_id: str) -> dict:
@@ -126,6 +130,8 @@ class Outbox:
             # 已接取的投递属于收尾工作，可以在 winding_down 阶段完成。
             if row["status"] != "pending" or row["attempts"] >= self.max_attempts:
                 raise AdmissionDenied("投递状态或累计次数不允许再次发送")
+            if self.before_send:
+                self.before_send(tx, row)
             tx.execute(
                 "INSERT INTO work(id,activity_id,kind,status,started_at) "
                 "VALUES(?,?,'delivery','running',?)",
@@ -212,6 +218,8 @@ class Outbox:
                 return self.get(delivery_id)
             if row["status"] != "pending":
                 raise Conflict("本地投递不是待发送状态")
+            if self.before_send:
+                self.before_send(tx, row)
             self._check_audience(tx, row["activity_id"], row["conversation_id"])
             state = tx.execute("SELECT * FROM characters WHERE id='main'").fetchone()
             if state["paused"] or state["phase"] == "sleeping":

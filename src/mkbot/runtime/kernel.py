@@ -12,6 +12,8 @@ from mkbot.assets.service import AssetService
 from mkbot.channels.internal import InternalChat
 from mkbot.character.affect import AffectService, AffectSettings
 from mkbot.character.body import BodyService
+from mkbot.character.curiosity import Curiosity
+from mkbot.character.curiosity_contracts import CuriositySettings
 from mkbot.character.relationships import RelationshipService, RelationshipSettings
 from mkbot.character.rhythm import BodySettings
 from mkbot.character.self_context import SelfContextService, SelfContextSettings
@@ -24,9 +26,11 @@ from mkbot.memory.service import MemoryService
 from mkbot.models.contracts import GatewaySettings
 from mkbot.models.gateway import ModelGateway
 from mkbot.plugins.affect import affect_plugin
+from mkbot.plugins.curiosity import curiosity_plugin
 from mkbot.plugins.life import life_plugin
 from mkbot.plugins.memory import memory_plugin
 from mkbot.plugins.notebook import notebook_plugin
+from mkbot.plugins.outreach import outreach_plugin
 from mkbot.plugins.plans import plans_plugin
 from mkbot.plugins.registry import PluginRegistry
 from mkbot.plugins.relationships import relationships_plugin
@@ -38,6 +42,8 @@ from mkbot.runtime.context import ContextBuilder
 from mkbot.runtime.coordinator import Coordinator
 from mkbot.runtime.inbox import InboxService
 from mkbot.runtime.lifecycle import Lifecycle
+from mkbot.runtime.outreach import Outreach
+from mkbot.runtime.outreach_contracts import OutreachSettings
 from mkbot.runtime.plans import PlanService
 from mkbot.runtime.recovery import RecoveryService
 from mkbot.runtime.scheduling import SchedulerSettings
@@ -124,6 +130,19 @@ class Kernel:
             self.plans = PlanService(self)
             self.commitments = Commitments(self)
             try:
+                self.config.get("curiosity")
+            except NotFound:
+                self.config.put("curiosity", CuriositySettings().model_dump(), 0)
+            self.curiosity = Curiosity(self)
+            try:
+                self.config.get("outreach")
+            except NotFound:
+                self.config.put("outreach", OutreachSettings().model_dump(), 0)
+            self.outreach = Outreach(self)
+            self.memory.outreach_validator = self.outreach.assert_in
+            self.outbox.before_send = self.outreach.before_send_in
+            self.outbox.on_queued_in = self.outreach.queued_in
+            try:
                 self.config.get("renewal")
             except NotFound:
                 self.config.put("renewal", RenewalPolicy().model_dump(), 0)
@@ -150,6 +169,8 @@ class Kernel:
             self.plugins.register(plans_plugin(self.plans))
             self.plugins.register(relationships_plugin(self.relationships))
             self.plugins.register(affect_plugin(self.affect))
+            self.plugins.register(outreach_plugin(self.outreach))
+            self.plugins.register(curiosity_plugin(self.curiosity))
             self.body.sync()
         except BaseException:
             if hasattr(self, "db"):
@@ -165,7 +186,9 @@ class Kernel:
         self._changed.set()
 
     def on_sent(self, activity_id: str) -> None:
+        self.outreach.tick()
         self.plans.reconcile()
+        self.curiosity.reconcile()
         self.relationships.commit(activity_id)
         self.affect.commit(activity_id)
         self.memory.commit_uses(activity_id)

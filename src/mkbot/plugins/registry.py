@@ -53,7 +53,7 @@ class PluginRegistry:
             for p in self.plugins.values()
         ]
 
-    def definitions(self) -> list[ToolDefinition]:
+    def definitions(self, activity_kind: str | None = None) -> list[ToolDefinition]:
         return [
             ToolDefinition(
                 name=name,
@@ -61,6 +61,7 @@ class PluginRegistry:
                 parameters=tool.arguments.model_json_schema(),
             )
             for name, (_, tool) in self.tools.items()
+            if activity_kind != "outreach" or name == "outreach__decide"
         ]
 
     def instructions(self) -> str:
@@ -72,6 +73,11 @@ class PluginRegistry:
     async def execute(self, activity_id: str, key: str, call: ToolCall) -> ToolResult:
         if self.context_validator:
             self.context_validator(activity_id)
+        kind = self.db.rows("SELECT kind FROM activities WHERE id=?", (activity_id,))[0]["kind"]
+        if kind == "outreach" and call.name != "outreach__decide":
+            return ToolResult(
+                ok=False, error="主动联系评估仅使用 outreach__decide；其他活动在原工作中处理"
+            )
         if not key or len(key) > 200:
             raise ValueError("工具调用需要稳定且有限长度的键")
         if call.name not in self.tools:
