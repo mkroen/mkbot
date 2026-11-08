@@ -15,6 +15,7 @@ from mkbot.memory.contracts import (
     MemoryRef,
     MemorySettings,
 )
+from mkbot.memory.dependencies import MemoryDependencies
 from mkbot.memory.retrieval import match, normalize, terms
 from mkbot.runtime.clock import timestamp
 from mkbot.runtime.lifecycle import Lifecycle, audit
@@ -52,6 +53,7 @@ class MemoryService:
             lifecycle.clock,
             config,
         )
+        self.dependencies = MemoryDependencies(self)
 
     def settings(self) -> MemorySettings:
         return MemorySettings.model_validate(self.config.get("memory")["content"])
@@ -63,12 +65,21 @@ class MemoryService:
         result = dict(row)
         for key in ("subjects", "use_scope", "disclosure_scope"):
             result[key] = json.loads(result[key])
-        result["source_refs"] = [
-            r[0]
-            for r in tx.execute(
-                "SELECT source_id FROM memory_evidence WHERE memory_id=? ORDER BY source_id",
+        sources = list(
+            tx.execute(
+                "SELECT e.source_id,e.role,s.independent FROM memory_evidence e "
+                "JOIN memory_sources s ON s.id=e.source_id "
+                "WHERE e.memory_id=? ORDER BY e.source_id",
                 (memory_id,),
             )
+        )
+        result["source_refs"] = [r["source_id"] for r in sources]
+        result["source_roles"] = {r["source_id"]: r["role"] for r in sources}
+        result["evidence_refs"] = [
+            r["source_id"] for r in sources if r["role"] != "scope" and r["independent"]
+        ]
+        result["scope_refs"] = [
+            r["source_id"] for r in sources if r["role"] == "scope" or not r["independent"]
         ]
         return result
 
@@ -339,6 +350,7 @@ class MemoryService:
         operator: bool = False,
         pending: bool = False,
         scope_only_ids: set[str] | None = None,
+        scope_only_sources: set[str] | None = None,
     ) -> str:
         if not operator and not activity_id:
             raise ValueError("记忆提议需要真实活动或操作者身份")
@@ -348,6 +360,7 @@ class MemoryService:
         memory_id = str(uuid4())
         audience = self._audience(tx, activity_id) if activity_id else "@self"
         scope_only_ids = set(scope_only_ids or [])
+        scope_only_sources = set(scope_only_sources or [])
         if activity_id:
             for item in tx.execute(
                 "SELECT memory_id FROM memory_comparisons WHERE activity_id=? AND scope_only=1",
@@ -359,6 +372,15 @@ class MemoryService:
         if not operator:
             self.lifecycle.check_admission(tx, activity_id)
         roots, parents, scope_parents, use_scopes, disclosure_scopes = {}, [], [], [], []
+        source_roles = {}
+
+        def register(source, role):
+            key = source["id"]
+            roots[key] = source
+            order = {"scope": 0, "legacy": 1, "content": 2}
+            if key not in source_roles or order[role] > order[source_roles[key]]:
+                source_roles[key] = role
+
         explicit_evidence = set()
         refs = set(proposal.source_refs)
         if not operator:
@@ -377,22 +399,28 @@ class MemoryService:
                     raise Conflict("不能从已过期记忆生成新的记录")
                 use_scopes.append(parent["use_scope"])
                 disclosure_scopes.append(parent["disclosure_scope"])
-                if scope_only_ids and parent["id"] in scope_only_ids:
+                explicit = ref in proposal.source_refs and parent["id"] not in scope_only_ids
+                if not explicit:
                     scope_parents.append(parent)
-                    scope_source = self._scope_dependency(tx, parent, memory_id)
-                    roots[scope_source["id"]] = scope_source
-                    continue
-                parents.append(parent)
+                    if parent["id"] in scope_only_ids:
+                        register(self._scope_dependency(tx, parent, memory_id), "scope")
+                        continue
+                else:
+                    parents.append(parent)
                 for root in parent["source_refs"]:
-                    roots[root] = self._source(tx, root)
-                    if ref in proposal.source_refs and roots[root]["independent"]:
+                    register(
+                        self._source(tx, root),
+                        parent["source_roles"][root] if explicit else "scope",
+                    )
+                    if explicit and root in parent["evidence_refs"]:
                         explicit_evidence.add(root)
             else:
                 source = self._source(tx, ref)
-                roots[ref] = source
+                explicit = ref in proposal.source_refs and ref not in scope_only_sources
+                register(source, "content" if explicit and source["independent"] else "scope")
                 use_scopes.append(source["use_scope"])
                 disclosure_scopes.append(source["disclosure_scope"])
-                if ref in proposal.source_refs and source["independent"]:
+                if explicit and source["independent"]:
                     explicit_evidence.add(ref)
         inherited_use = intersection(use_scopes)
         if audience == "@self" and allows(inherited_use, "@self"):
@@ -415,7 +443,11 @@ class MemoryService:
             raise Conflict("来源不允许用于当前会话")
         if not explicit_evidence:
             raise Conflict("记忆需要明确的独立来源，活动范围不能作为事实证据")
-        evidence = {key: source for key, source in roots.items() if source["independent"]}
+        evidence = {
+            key: source
+            for key, source in roots.items()
+            if source_roles[key] != "scope" and source["independent"]
+        }
         kinds = {source["kind"] for source in evidence.values()}
         actors = {source["actor_id"] for source in evidence.values()}
         confidence = (
@@ -469,7 +501,8 @@ class MemoryService:
             ),
         )
         tx.executemany(
-            "INSERT INTO memory_evidence VALUES(?,?)", [(memory_id, source) for source in roots]
+            "INSERT INTO memory_evidence(memory_id,source_id,role) VALUES(?,?,?)",
+            [(memory_id, source, source_roles[source]) for source in roots],
         )
         tx.executemany(
             "INSERT INTO memory_derivations(parent_id,child_id) VALUES(?,?)",
@@ -500,7 +533,7 @@ class MemoryService:
                 "WHERE id=?",
                 (memory_id, now, old["id"]),
             )
-            descendants = self._descendants(tx, [old["id"]])
+            descendants = self._descendants(tx, [old["id"]], include_scope=False)
             for child in descendants - {old["id"]}:
                 tx.execute(
                     "UPDATE memories SET "
@@ -590,8 +623,7 @@ class MemoryService:
                 (row["plan_id"], row["id"]),
             )
 
-    def _invalidate_activities(self, tx, affected: set[str], reason: str) -> None:
-        now = timestamp(self.clock.now())
+    def _activity_closure_in(self, tx, affected: set[str]) -> set[str]:
         pending = list(affected)
         affected = set(affected)
         while pending:
@@ -604,7 +636,19 @@ class MemoryService:
                 if row[0] not in affected:
                     affected.add(row[0])
                     pending.append(row[0])
+        return affected
+
+    def _invalidate_activities(self, tx, affected: set[str], reason: str) -> None:
+        now = timestamp(self.clock.now())
+        affected = self._activity_closure_in(tx, affected)
         for activity_id in affected:
+            tx.execute(
+                "UPDATE model_input_snapshots SET status='redacted',payload=NULL,provenance=NULL,"
+                "stored_bytes=0,removed_at=?,removal_reason='引用资料失效，输入快照已清理' "
+                "WHERE activity_id=?",
+                (now, activity_id),
+            )
+            tx.execute("DELETE FROM activity_prompt_layout WHERE activity_id=?", (activity_id,))
             tx.execute(
                 "UPDATE curiosity_questions SET reason='',persona_interest='',basis_refs='[]',"
                 "revision=revision+1 WHERE plan_id=?",
@@ -691,24 +735,36 @@ class MemoryService:
             )
             audit(tx, "context.invalidated", activity_id, {"reason": reason}, now)
 
+    def _edit_plan_in(self, tx, memory_id: str, edit: MemoryEdit):
+        old = self._row(tx, memory_id)
+        if old["revision"] != edit.expected_revision or old["status"] != "active":
+            raise Conflict("记忆版本已变化或不再有效")
+        for field in ("use_scope", "disclosure_scope"):
+            value = getattr(edit, field)
+            if value and not subset(value, old[field]) and not edit.allow_wider_sharing:
+                raise Conflict("扩大共享范围需要明确启用 allow_wider_sharing")
+        values = {
+            key: value
+            for key, value in edit.model_dump(exclude_unset=True).items()
+            if key not in ("expected_revision", "allow_wider_sharing")
+            and (timestamp(value) if key == "valid_until" and value else value) != old[key]
+        }
+        if old["kind"] == "current_state" and "valid_until" in values:
+            if values["valid_until"] is None:
+                raise ValueError("临时近况不能清空有效期")
+        sharing_changed = any(key in values for key in ("use_scope", "disclosure_scope"))
+        if not values:
+            affected = set()
+        elif set(values) <= {"tier", "importance"}:
+            affected = {memory_id}
+        else:
+            affected = self._descendants(tx, [memory_id], include_scope=sharing_changed)
+        return old, values, affected, sharing_changed
+
     def revise(self, memory_id: str, edit: MemoryEdit) -> dict:
         now = timestamp(self.clock.now())
         with self.db.transaction() as tx:
-            old = self._row(tx, memory_id)
-            if old["revision"] != edit.expected_revision or old["status"] != "active":
-                raise Conflict("记忆版本已变化或不再有效")
-            for field in ("use_scope", "disclosure_scope"):
-                value = getattr(edit, field)
-                if value and not subset(value, old[field]) and not edit.allow_wider_sharing:
-                    raise Conflict("扩大共享范围需要明确启用 allow_wider_sharing")
-            values = {
-                key: value
-                for key, value in edit.model_dump(exclude_unset=True).items()
-                if key not in ("expected_revision", "allow_wider_sharing")
-            }
-            if old["kind"] == "current_state" and "valid_until" in values:
-                if values["valid_until"] is None:
-                    raise ValueError("临时近况不能清空有效期")
+            old, values, affected, sharing_changed = self._edit_plan_in(tx, memory_id, edit)
             if not values:
                 return old
             for key, value in values.items():
@@ -723,7 +779,6 @@ class MemoryService:
             tx.execute(
                 "UPDATE memories SET revision=revision+1,updated_at=? WHERE id=?", (now, memory_id)
             )
-            affected = self._descendants(tx, [memory_id])
             # 旧派生摘要不能在父事实改变后继续冒充当前事实。
             for child in affected - {memory_id}:
                 tx.execute(
@@ -753,7 +808,9 @@ class MemoryService:
                 raise Conflict("记忆版本已变化")
             affected = {memory_id}
             raw_activities = set()
-            for source in item["source_refs"]:
+            # 遗忘仍覆盖全部实际输入，避免换一份事实依据重新带出私人上下文。
+            suppressed = item["source_refs"]
+            for source in suppressed:
                 tx.execute("INSERT OR IGNORE INTO memory_suppression VALUES(?,?)", (source, now))
                 tx.execute("UPDATE memory_sources SET content=NULL WHERE id=?", (source,))
                 self._redact_commitment_feedback(tx, source_id=source)
@@ -802,7 +859,7 @@ class MemoryService:
                 tx,
                 "memory.forgotten",
                 memory_id,
-                {"affected_count": len(affected), "suppressed_sources": len(item["source_refs"])},
+                {"affected_count": len(affected), "suppressed_sources": len(suppressed)},
                 now,
             )
         return {
@@ -815,7 +872,8 @@ class MemoryService:
         with self.db.transaction() as tx:
             item = self._row(tx, memory_id)
             affected = {memory_id}
-            for source in item["source_refs"]:
+            suppressed = item["source_refs"]
+            for source in suppressed:
                 affected.update(
                     row[0]
                     for row in tx.execute(
@@ -827,7 +885,8 @@ class MemoryService:
                 "id": memory_id,
                 "expected_revision": item["revision"],
                 "affected_ids": sorted(affected),
-                "source_count": len(item["source_refs"]),
+                "source_count": len(suppressed),
+                "context_source_count": len(item["scope_refs"]),
                 "original_chat_retained": True,
                 "source_reextraction_blocked": True,
             }
@@ -949,7 +1008,7 @@ class MemoryService:
             selected, evidence_by_fact, size = [], {}, 0
             for row in candidates:
                 sources = {
-                    key for key in row["source_refs"] if self._source(tx, key)["independent"]
+                    key for key in row["evidence_refs"] if self._source(tx, key)["independent"]
                 }
                 # 一条消息可包含多个不同事实。同源只消除完全相同的记录，
                 # 独立证据数量与使用强化继续由根来源账本计算。
@@ -999,7 +1058,7 @@ class MemoryService:
         # 范围依赖保留在服务端，不作为可引用的独立事实来源提供给模型。
         item["source_refs"] = [
             key
-            for key in row["source_refs"]
+            for key in row.get("evidence_refs", row["source_refs"])
             if not key.startswith(("activity:", "delivery:", "scope:"))
         ]
         return item
@@ -1017,7 +1076,7 @@ class MemoryService:
             independent = {
                 source
                 for row in facts
-                for source in row["source_refs"]
+                for source in row["evidence_refs"]
                 if self._source(tx, source)["independent"]
             }
         return {

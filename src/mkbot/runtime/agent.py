@@ -175,9 +175,18 @@ class AgentLoop:
                     and message["content"].startswith("运行状态资料：\n")
                 ):
                     state["messages"][index] = replacement
+                    k.diagnostics.note_message(
+                        activity["id"], index, Message.model_validate(replacement), "runtime"
+                    )
                     break
             else:
                 state["messages"].append(replacement)
+                k.diagnostics.note_message(
+                    activity["id"],
+                    len(state["messages"]) - 1,
+                    Message.model_validate(replacement),
+                    "runtime",
+                )
         self._save(activity["id"], state)
 
     def _save(self, activity_id: str, state: dict, *, allow_stale: bool = False) -> None:
@@ -316,6 +325,9 @@ class AgentLoop:
                     content="本轮已经确认的工具执行回执。成功的外部动作不要重做；节选不代表完整结果。"
                     "未应用的旧终止决定已撤销，请结合新近况重新选择下一步。\n" + encode(receipts),
                 )
+            )
+            k.diagnostics.note_message(
+                activity_id, len(messages) - 1, messages[-1], "confirmed_tools"
             )
         k.memory.select_sources(activity_id, sources)
         updated = state | {

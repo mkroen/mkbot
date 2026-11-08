@@ -117,6 +117,10 @@
             <span class="nav-icon" data-icon="file"></span
             ><span class="nav-text">运行记录</span>
           </button>
+          <button data-view="diagnostics">
+            <span class="nav-icon" data-icon="layers"></span
+            ><span class="nav-text">单轮诊断</span>
+          </button>
         </nav>
         <div class="sidebar-bottom">
           <span class="status-dot"></span><span class="nav-text">本地实例</span
@@ -507,6 +511,7 @@
           </section>
           <section id="outreach" class="view" hidden></section>
           <section id="curiosity" class="view" hidden></section>
+          <section id="diagnostics" class="view" hidden></section>
           <section id="scheduler" class="view" hidden>
             <div class="grid-two">
               <article class="panel">
@@ -2445,7 +2450,11 @@
                 <div class="button-row">
                   <button class="primary" type="submit">保存记忆</button
                   ><span id="memory-editor-version" class="muted"></span>
+                  <button id="memory-edit-preview" type="button" hidden>
+                    查看修改影响
+                  </button>
                 </div>
+                <div id="memory-edit-impact" class="row-card" hidden></div>
               </form>
             </article>
             <div id="memory-list"></div>

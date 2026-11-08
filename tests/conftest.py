@@ -6,7 +6,23 @@ from mkbot.runtime.clock import ManualClock
 from mkbot.runtime.kernel import Kernel
 
 
+def restore_v20_memory_dependency_schema(connection):
+    connection.execute("ALTER TABLE memory_evidence DROP COLUMN role")
+    connection.execute(
+        "UPDATE memory_versions SET snapshot=json_remove(snapshot,"
+        "'$.source_roles','$.evidence_refs','$.scope_refs')"
+    )
+
+
+def restore_v19_diagnostic_schema(connection):
+    restore_v20_memory_dependency_schema(connection)
+    connection.execute("DROP TABLE model_input_snapshots")
+    connection.execute("DROP TABLE activity_prompt_layout")
+    connection.execute("DELETE FROM config_revisions WHERE name='diagnostics'")
+
+
 def restore_v18_curiosity_schema(connection):
+    restore_v19_diagnostic_schema(connection)
     assert connection.execute("SELECT count(*) FROM curiosity_questions").fetchone()[0] == 0
     for table in (
         "curiosity_selections",

@@ -10,6 +10,11 @@ import { createRootBudgets } from "./root-budgets.mjs";
 import { createCommitments } from "./commitments.mjs";
 import { createOutreach } from "./outreach.mjs";
 import { createCuriosity } from "./curiosity.mjs";
+import { createDiagnostics } from "./diagnostics.mjs";
+import {
+  createMemoryDependencies,
+  memorySources,
+} from "./memory-dependencies.mjs";
 const $ = (id) => document.getElementById(id);
 let token = sessionStorage.getItem("mkbot-token") || "";
 let revision = 0;
@@ -50,6 +55,7 @@ const titles = {
   people: "人物关系",
   outreach: "主动联系",
   curiosity: "兴趣与问题",
+  diagnostics: "单轮诊断",
   models: "模型与路由",
   plugins: "能力插件",
   usage: "资源额度",
@@ -166,6 +172,7 @@ const descriptions = {
   models: "统一管理主会话与能力调用的模型、价格和备用路由。",
   usage: "查看已结算用量与预留额度，未知用量会继续占用预留。",
   audit: "从持久记录中追踪状态变化、模型请求和工具行动。",
+  diagnostics: "查看当时的输入、执行依据和回执，找到停顿与失败发生的位置。",
 };
 const iconPaths = {
   home: '<path d="m3 10 9-7 9 7v10H3Z"/><path d="M9 20v-7h6v7"/>',
@@ -533,7 +540,7 @@ async function activities() {
     ? rows
         .map(
           (x) =>
-            `<article class="row-card"><div class="row-top"><strong>${escapeHtml(x.goal)}</strong><span class="badge">${escapeHtml(labels[x.status] || x.status)}</span></div><div class="row-meta">${escapeHtml(x.kind)} · ${when(x.created_at)} · ${x.steps} 步</div>${x.checkpoint.agent?.result?.text ? `<p>${escapeHtml(x.checkpoint.agent.result.text)}</p>` : ""}${x.checkpoint.agent?.stopped_reason ? `<p class="muted">${escapeHtml(x.checkpoint.agent.stopped_reason)}</p>` : ""}<div class="button-row">${activityButtons(x)}<button data-root-budget="${escapeHtml(x.root_id)}" data-budget-basis="${escapeHtml(x.id)}">查看执行额度</button></div></article>`,
+            `<article class="row-card"><div class="row-top"><strong>${escapeHtml(x.goal)}</strong><span class="badge">${escapeHtml(labels[x.status] || x.status)}</span></div><div class="row-meta">${escapeHtml(x.kind)} · ${when(x.created_at)} · ${x.steps} 步</div>${x.checkpoint.agent?.result?.text ? `<p>${escapeHtml(x.checkpoint.agent.result.text)}</p>` : ""}${x.checkpoint.agent?.stopped_reason ? `<p class="muted">${escapeHtml(x.checkpoint.agent.stopped_reason)}</p>` : ""}<div class="button-row">${activityButtons(x)}<button data-diagnostic-activity="${escapeHtml(x.id)}">查看单轮诊断</button><button data-root-budget="${escapeHtml(x.root_id)}" data-budget-basis="${escapeHtml(x.id)}">查看执行额度</button></div></article>`,
         )
         .join("")
     : empty("还没有运行活动");
@@ -637,7 +644,7 @@ async function models() {
     ? calls
         .map(
           (call) =>
-            `<div class="row-card"><div class="row-top"><strong>${escapeHtml(call.model)}</strong><span class="badge">${escapeHtml(labels[call.status] || call.status)}</span></div><p>${escapeHtml(call.provider)} · ${escapeHtml(call.role)} · 第 ${call.attempt} 次 · ${call.elapsed_ms ?? "—"} ms</p><div class="row-meta">${when(call.started_at)} · ${call.usage ? `输入 ${call.usage.input_tokens} / 输出 ${call.usage.output_tokens} token` : "用量未知，保留预留"}${call.error_kind ? ` · ${escapeHtml(call.error_kind)}` : ""}</div></div>`,
+            `<div class="row-card"><div class="row-top"><strong>${escapeHtml(call.model)}</strong><span class="badge">${escapeHtml(labels[call.status] || call.status)}</span></div><p>${escapeHtml(call.provider)} · ${escapeHtml(call.role)} · 第 ${call.attempt} 次 · ${call.elapsed_ms ?? "—"} ms</p><div class="row-meta">${when(call.started_at)} · ${call.usage ? `输入 ${call.usage.input_tokens} / 输出 ${call.usage.output_tokens} token` : "用量未知，保留预留"}${call.error_kind ? ` · ${escapeHtml(call.error_kind)}` : ""}</div><div class="button-row"><button data-diagnostic-call="${escapeHtml(call.id)}">查看调用输入与结果</button></div></div>`,
         )
         .join("")
     : empty("还没有模型调用记录");
@@ -672,9 +679,9 @@ function memoryCard(item, editable = true) {
     <details><summary>范围与来源</summary><dl class="memory-details">
       ${item.use_scope ? `<dt>可用于</dt><dd>${escapeHtml(scopeText(item.use_scope))}</dd><dt>可表达给</dt><dd>${escapeHtml(scopeText(item.disclosure_scope))}</dd>` : ""}
       <dt>有效至</dt><dd>${item.valid_until ? when(item.valid_until) : "未设截止时间"}</dd>
-      <dt>根来源</dt><dd>${item.source_refs.map((ref) => `<button class="source-link" data-memory-source="${escapeHtml(ref)}">${escapeHtml(ref)}</button>`).join(" ")}</dd>
+      <dt>根来源</dt><dd>${memorySources(item)}</dd>
       <dt>记录编号</dt><dd>${escapeHtml(item.id)}</dd></dl></details>
-    ${editable ? `<div class="button-row">${item.status === "active" ? `<button data-memory-edit="${item.id}">编辑</button><button data-memory-forget="${item.id}" class="danger-text">遗忘</button>` : `<span class="badge">${escapeHtml(labels[item.status])}</span>`}<button data-memory-history="${item.id}">修订记录</button></div>` : ""}
+    ${editable ? `<div class="button-row">${item.status === "active" ? `<button data-memory-edit="${item.id}">编辑</button><button data-memory-forget="${item.id}" class="danger-text">遗忘</button>` : `<span class="badge">${escapeHtml(labels[item.status])}</span>`}<button data-memory-history="${item.id}">修订记录</button><button data-memory-dependencies="${item.id}">查看依赖</button></div>` : ""}
   </article>`;
 }
 async function memoryList() {
@@ -714,6 +721,8 @@ function localDate(value) {
 }
 function memoryEditor(item = null) {
   editingMemory = item;
+  memoryDependencies.clearImpact();
+  $("memory-edit-preview").hidden = !item;
   $("memory-editor").hidden = false;
   $("memory-editor-title").textContent = item ? "修改记忆" : "录入记忆";
   $("memory-editor-version").textContent = item
@@ -956,6 +965,7 @@ const rootBudgets = createRootBudgets({
   },
 });
 const loaders = {
+  diagnostics: () => diagnostics.enter(),
   curiosity: () => curiosity.enter(),
   outreach: () => outreach.enter(),
   chat: () => chat.enter(),
@@ -993,6 +1003,19 @@ const curiosity = createCuriosity({
         ?.scrollIntoView({ behavior: "smooth", block: "start" });
   },
 });
+const memoryDependencies = createMemoryDependencies({ api, action, notice });
+const diagnostics = createDiagnostics({
+  api,
+  action,
+  notice,
+  navigate,
+  when,
+  isActive: () => currentView === "diagnostics",
+  openRecovery: async (id) => {
+    await navigate("overview");
+    await openRecovery(id);
+  },
+});
 async function loadView() {
   await loaders[currentView]();
   $("updated").textContent =
@@ -1021,6 +1044,8 @@ $("logout").addEventListener("click", () => {
   location.reload();
 });
 async function navigate(view) {
+  memoryDependencies.stop();
+  diagnostics.stop();
   chat.stop();
   consolidation.stop();
   memoryReview.stop();
@@ -1320,7 +1345,11 @@ $("recovery-form").addEventListener("submit", (event) => {
 });
 $("activity-list").addEventListener("click", (e) => {
   const button = e.target.closest("button");
-  if (!button) return;
+  if (
+    !button ||
+    !(button.dataset.run || button.dataset.claim || button.dataset.transition)
+  )
+    return;
   action(async () => {
     button.disabled = true;
     try {
@@ -1415,6 +1444,7 @@ $("memory-next").addEventListener("click", () => {
 });
 $("memory-new").addEventListener("click", () => memoryEditor());
 $("memory-editor-close").addEventListener("click", () => {
+  memoryDependencies.clearImpact();
   $("memory-editor").hidden = true;
 });
 $("memory-history-close").addEventListener("click", () => {
@@ -1423,25 +1453,44 @@ $("memory-history-close").addEventListener("click", () => {
 $("memory-kind").addEventListener("change", () => {
   $("memory-expiry").required = $("memory-kind").value === "current_state";
 });
+function memoryContentValues() {
+  const expiry = $("memory-expiry").value;
+  return {
+    content: $("memory-content").value,
+    tier: $("memory-edit-tier").value,
+    importance: Number($("memory-importance").value),
+    valid_until:
+      editingMemory && expiry === localDate(editingMemory.valid_until)
+        ? editingMemory.valid_until
+        : expiry
+          ? new Date(expiry).toISOString()
+          : null,
+  };
+}
+function memoryEditValues() {
+  return {
+    ...memoryContentValues(),
+    expected_revision: editingMemory.revision,
+    use_scope: splitIds($("memory-use").value),
+    disclosure_scope: splitIds($("memory-disclosure").value),
+    allow_wider_sharing: $("memory-sharing").checked,
+  };
+}
+$("memory-edit-form").addEventListener("input", () =>
+  memoryDependencies.clearImpact(),
+);
+$("memory-edit-preview").addEventListener("click", () =>
+  action(async () => {
+    if (editingMemory)
+      await memoryDependencies.preview(editingMemory.id, memoryEditValues());
+  }),
+);
 $("memory-edit-form").addEventListener("submit", (e) => {
   e.preventDefault();
   action(async () => {
-    const content = {
-      content: $("memory-content").value,
-      tier: $("memory-edit-tier").value,
-      importance: Number($("memory-importance").value),
-      valid_until: $("memory-expiry").value
-        ? new Date($("memory-expiry").value).toISOString()
-        : null,
-    };
+    const content = memoryContentValues();
     if (editingMemory) {
-      await api(`memory/${editingMemory.id}`, "PUT", {
-        ...content,
-        expected_revision: editingMemory.revision,
-        use_scope: splitIds($("memory-use").value),
-        disclosure_scope: splitIds($("memory-disclosure").value),
-        allow_wider_sharing: $("memory-sharing").checked,
-      });
+      await api(`memory/${editingMemory.id}`, "PUT", memoryEditValues());
     } else {
       await api("memory", "POST", {
         ...content,
@@ -1453,7 +1502,8 @@ $("memory-edit-form").addEventListener("submit", (e) => {
     $("memory-editor").hidden = true;
     await memoryList();
     $("memory-preview-result").replaceChildren();
-    notice("记忆已保存；引用旧版本的活动需要重新构建上下文");
+    memoryDependencies.clearImpact();
+    notice("记忆已保存；有实际变更时按已登记依赖处理旧版本");
   });
 });
 $("memory-list").addEventListener("click", (e) => {
@@ -1478,7 +1528,7 @@ $("memory-list").addEventListener("click", (e) => {
         `memory/${button.dataset.memoryForget}/forget-preview`,
       );
       $("memory-forget-impact").textContent =
-        `将遗忘 ${forgettingMemory.affected_ids.length} 条记忆，阻止从 ${forgettingMemory.source_count} 个旧来源重新提炼。`;
+        `将遗忘 ${forgettingMemory.affected_ids.length} 条记忆，阻止从 ${forgettingMemory.source_count} 个旧来源重新提炼，其中 ${forgettingMemory.context_source_count || 0} 项为范围依赖。遗忘覆盖全部实际输入，这些数量不等于事实确认次数。`;
       $("memory-forget-dialog").showModal();
     }
   });

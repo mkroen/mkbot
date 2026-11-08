@@ -36,7 +36,9 @@ class ContextBuilder:
     def build(self, activity: dict) -> list[Message]:
         k = self.kernel
         if activity["kind"] == k.consolidation.kind:
-            return k.consolidation.context(activity)
+            messages = k.consolidation.context(activity)
+            k.diagnostics.note_layout(activity, messages)
+            return messages
         trusted_chat_template = (
             activity["kind"] == "chat"
             and activity["origin"] == "user"
@@ -277,6 +279,27 @@ class ContextBuilder:
                             images=[ImageInput(asset_id=item["id"]) for item in selected],
                         )
                     )
+        persona_text = f"角色配置（版本 {persona['revision']}）：\n{encode(persona['content'])}\n"
+        capabilities_text = f"可用能力：\n{k.plugins.instructions()}"
+        rules_end = len(system) - len(persona_text) - len(capabilities_text)
+        k.diagnostics.note_layout(
+            activity,
+            messages,
+            system_parts=[
+                {"kind": "rules", "start": 0, "end": rules_end},
+                {
+                    "kind": "persona",
+                    "start": rules_end,
+                    "end": rules_end + len(persona_text),
+                    "config_revision": persona["revision"],
+                },
+                {
+                    "kind": "capabilities",
+                    "start": rules_end + len(persona_text),
+                    "end": len(system),
+                },
+            ],
+        )
         return messages
 
     def _sent_replies(self, activity: dict) -> list[dict]:

@@ -1418,7 +1418,20 @@ input[role="switch"]:checked:before {
   font: inherit;
   line-height: 1.7;
 }
+#diagnostics pre {
+  max-height: 420px;
+  overflow: auto;
+  min-width: 0;
+}
+#diagnostics details {
+  margin-top: 12px;
+}
+#diagnostics summary {
+  cursor: pointer;
+  overflow-wrap: anywhere;
+}
 #memory-source-dialog,
+#memory-dependencies-dialog,
 #consolidation-output-dialog {
   width: min(760px, calc(100vw - 32px));
   max-width: calc(100vw - 32px);
@@ -1426,6 +1439,7 @@ input[role="switch"]:checked:before {
   overflow-y: auto;
 }
 #memory-source-id,
+#memory-dependencies-dialog p,
 #consolidation-jobs .small-copy {
   overflow-wrap: anywhere;
 }

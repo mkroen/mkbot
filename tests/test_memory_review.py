@@ -361,7 +361,9 @@ def test_v12_upgrade_preserves_memories_and_initializes_reviews(tmp_path, clock)
     second = Kernel(directory, clock)
     try:
         assert second.db.rows("PRAGMA user_version")[0]["user_version"] == SCHEMA_VERSION
-        assert second.memory.get(old["id"]) == old
+        upgraded = second.memory.get(old["id"])
+        assert upgraded | {"source_roles": old["source_roles"]} == old
+        assert set(upgraded["source_roles"].values()) == {"legacy"}
         assert second.memory_review.list()["pending_count"] == 0
     finally:
         second.close()

@@ -36,6 +36,7 @@ class ModelGateway:
         self.providers: dict[str, Provider] = {}
         self.context_validator = None
         self.image_loader = None
+        self.input_capture = None
         self._lock = asyncio.Lock()
         with self.db.transaction() as tx:
             tx.execute("UPDATE model_calls SET status='unknown' WHERE status='running'")
@@ -63,6 +64,8 @@ class ModelGateway:
     ) -> ModelReply:
         if not key or len(key) > 200:
             raise ValueError("模型调用需要稳定且有限长度的请求键")
+        messages = [message.model_copy(deep=True) for message in messages]
+        tools = [tool.model_copy(deep=True) for tool in tools] if tools else []
         snapshot = self.config.get("models")
         settings = GatewaySettings.model_validate(snapshot["content"])
         routes = settings.roles.get(role)
@@ -378,6 +381,8 @@ class ModelGateway:
                     },
                     timestamp(self.clock.now()),
                 )
+                if self.input_capture:
+                    self.input_capture(tx, attempt_id, activity_id, request)
         except BaseException:
             self.budgets.release_unstarted(attempt_id)
             self.lifecycle.finish_work(work_id, "failed", detail="尚未发出，未能持久保存调用")

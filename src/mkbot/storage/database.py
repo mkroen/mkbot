@@ -10,7 +10,7 @@ from typing import Any
 
 from mkbot.domain.errors import UnsupportedSchema
 
-SCHEMA_VERSION = 19
+SCHEMA_VERSION = 21
 
 SCHEMA = """
 CREATE TABLE characters (
@@ -581,6 +581,25 @@ CREATE TABLE curiosity_selections (
 """
 
 
+DIAGNOSTIC_SCHEMA = """
+CREATE TABLE activity_prompt_layout (
+    activity_id TEXT PRIMARY KEY REFERENCES activities(id),
+    layout TEXT NOT NULL, updated_at TEXT NOT NULL
+);
+CREATE TABLE model_input_snapshots (
+    call_id TEXT PRIMARY KEY REFERENCES model_calls(id),
+    activity_id TEXT NOT NULL REFERENCES activities(id),
+    status TEXT NOT NULL, payload TEXT, sections TEXT NOT NULL,
+    provenance TEXT, metrics TEXT NOT NULL, request_sha256 TEXT NOT NULL,
+    stored_bytes INTEGER NOT NULL DEFAULT 0, config_revision INTEGER NOT NULL,
+    captured_at TEXT NOT NULL, expires_at TEXT NOT NULL, removed_at TEXT,
+    removal_reason TEXT NOT NULL DEFAULT ''
+);
+CREATE INDEX model_input_activity ON model_input_snapshots(activity_id,captured_at);
+CREATE INDEX model_input_expiry ON model_input_snapshots(status,expires_at);
+"""
+
+
 def encode(value: Any) -> str:
     return json.dumps(value, ensure_ascii=False, separators=(",", ":"), sort_keys=True)
 
@@ -696,6 +715,19 @@ class Database:
         if version == 18:
             self.connection.executescript(
                 "BEGIN IMMEDIATE;\n" + CURIOSITY_SCHEMA + "\nPRAGMA user_version=19;\nCOMMIT;"
+            )
+            version = 19
+        if version == 19:
+            self.connection.executescript(
+                "BEGIN IMMEDIATE;\n" + DIAGNOSTIC_SCHEMA + "\nPRAGMA user_version=20;\nCOMMIT;"
+            )
+            version = 20
+        if version == 20:
+            # 旧记录没有保存每条来源的用途，保留保守语义，不反推历史证据。
+            self.connection.executescript(
+                "BEGIN IMMEDIATE; ALTER TABLE memory_evidence ADD COLUMN role TEXT NOT NULL "
+                "DEFAULT 'legacy' CHECK(role IN ('content','scope','legacy')); "
+                "PRAGMA user_version=21; COMMIT;"
             )
 
     @contextmanager

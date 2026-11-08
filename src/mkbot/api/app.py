@@ -47,6 +47,7 @@ from mkbot.models.contracts import GatewaySettings
 from mkbot.runtime.agent import ExecutionSettings
 from mkbot.runtime.clock import Clock
 from mkbot.runtime.commitment_contracts import CommitmentFeedback, ManualCommitmentFollowup
+from mkbot.runtime.diagnostic_contracts import DiagnosticSettings
 from mkbot.runtime.kernel import Kernel
 from mkbot.runtime.outreach_contracts import (
     ContactPolicy,
@@ -517,6 +518,14 @@ def create_app(data_dir: Path, token: str, *, clock: Clock | None = None) -> Fas
     async def memory_forget_preview(memory_id: str, k: KernelDependency):
         return k.memory.forget_preview(memory_id)
 
+    @app.get("/api/memory/{memory_id}/dependencies")
+    async def memory_dependencies(memory_id: str, k: KernelDependency):
+        return k.memory.dependencies.inspect(memory_id)
+
+    @app.post("/api/memory/{memory_id}/edit-preview")
+    async def memory_edit_preview(memory_id: str, request: MemoryEdit, k: KernelDependency):
+        return k.memory.dependencies.preview_edit(memory_id, request)
+
     @app.put("/api/memory/{memory_id}")
     async def edit_memory(memory_id: str, request: MemoryEdit, k: KernelDependency):
         return k.memory.revise(memory_id, request)
@@ -621,6 +630,10 @@ def create_app(data_dir: Path, token: str, *, clock: Clock | None = None) -> Fas
             request.content = BodySettings.model_validate(request.content).model_dump(mode="json")
         if name == "affect":
             request.content = AffectSettings.model_validate(request.content).model_dump(mode="json")
+        if name == "diagnostics":
+            request.content = DiagnosticSettings.model_validate(request.content).model_dump(
+                mode="json"
+            )
         result = k.config.put(name, request.content, request.expected_revision)
         k.notify()
         return result
@@ -628,6 +641,43 @@ def create_app(data_dir: Path, token: str, *, clock: Clock | None = None) -> Fas
     @app.get("/api/model-calls")
     async def model_calls(k: KernelDependency):
         return k.models.calls()
+
+    @app.get("/api/diagnostics")
+    async def diagnostics(k: KernelDependency):
+        return k.diagnostics.storage()
+
+    @app.get("/api/diagnostics/calls")
+    async def diagnostic_calls(
+        k: KernelDependency,
+        activity_id: str | None = None,
+        offset: int = Query(default=0, ge=0),
+        limit: int = Query(default=50, ge=1, le=100),
+    ):
+        return k.diagnostics.calls(activity_id, offset, limit)
+
+    @app.get("/api/diagnostics/calls/{call_id}")
+    async def diagnostic_call(call_id: str, k: KernelDependency):
+        return k.diagnostics.call(call_id)
+
+    @app.get("/api/diagnostics/calls/{call_id}/state")
+    async def diagnostic_call_state(call_id: str, k: KernelDependency):
+        return k.diagnostics.call_state(call_id)
+
+    @app.get("/api/diagnostics/activities")
+    async def diagnostic_activities(k: KernelDependency):
+        return k.diagnostics.activities()
+
+    @app.get("/api/diagnostics/activities/{activity_id}")
+    async def diagnostic_activity(activity_id: str, k: KernelDependency):
+        return k.diagnostics.activity(activity_id)
+
+    @app.get("/api/diagnostics/activities/{activity_id}/checkpoint")
+    async def diagnostic_checkpoint(activity_id: str, k: KernelDependency):
+        return k.diagnostics.checkpoint(activity_id)
+
+    @app.get("/api/diagnostics/tools/{tool_id}")
+    async def diagnostic_tool(tool_id: str, k: KernelDependency):
+        return k.diagnostics.tool(tool_id)
 
     @app.get("/api/config/{name}/history")
     async def config_history(name: str, k: KernelDependency):

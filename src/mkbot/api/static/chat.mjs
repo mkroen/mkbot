@@ -126,7 +126,7 @@ export function createChat({ api, getToken, isActive, navigate, notice }) {
     if (!activity) return "";
     const calls = activity.model_calls || [],
       tools = activity.tools || [];
-    return `<details class="chat-trace"><summary>本轮过程 · ${activity.steps} 步 · ${calls.length} 次模型调用${tools.length ? ` · ${tools.length} 次工具调用` : ""}</summary><ol>${calls.map((call) => `<li><strong>${esc(call.model)}</strong><span>${esc(labels[call.status] || call.status)}${call.error_kind ? ` · ${esc(call.error_kind)}` : ""}${call.usage ? ` · ${call.usage.input_tokens + call.usage.output_tokens} token` : " · 用量未知"}</span></li>`).join("")}${tools.map((tool) => `<li><strong>${esc(tool.tool)}</strong><span>${esc(labels[tool.status] || tool.status)}</span></li>`).join("")}</ol></details>`;
+    return `<details class="chat-trace"><summary>本轮过程 · ${activity.steps} 步 · ${calls.length} 次模型调用${tools.length ? ` · ${tools.length} 次工具调用` : ""}</summary><div class="button-row"><button type="button" data-diagnostic-activity="${esc(activity.id)}">查看单轮诊断</button></div><ol>${calls.map((call) => `<li><strong>${esc(call.model)}</strong><span>${esc(labels[call.status] || call.status)}${call.error_kind ? ` · ${esc(call.error_kind)}` : ""}${call.usage ? ` · ${call.usage.input_tokens + call.usage.output_tokens} token` : " · 用量未知"}</span><button type="button" data-diagnostic-call="${esc(call.id)}">查看输入</button></li>`).join("")}${tools.map((tool) => `<li><strong>${esc(tool.tool)}</strong><span>${esc(labels[tool.status] || tool.status)}</span></li>`).join("")}</ol></details>`;
   }
 
   function runCard(activity) {

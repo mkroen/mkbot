@@ -234,14 +234,14 @@ class MemoryReview:
             explicit_roots = set()
             for ref in proposal.source_refs:
                 roots = (
-                    self.k.memory._row(tx, ref[7:])["source_refs"]
+                    self.k.memory._row(tx, ref[7:])["evidence_refs"]
                     if ref.startswith("memory:")
                     else [ref]
                 )
                 explicit_roots.update(
                     key for key in roots if self.k.memory._source(tx, key)["independent"]
                 )
-            if not explicit_roots - set(existing["source_refs"]):
+            if not explicit_roots - set(existing["evidence_refs"]):
                 raise Conflict("更新需要新的独立陈述，不能只改写旧记忆")
             for item in tx.execute(
                 "SELECT id,candidate_id FROM memory_reviews WHERE activity_id=? AND existing_id=?",
@@ -416,6 +416,11 @@ class MemoryReview:
                             importance=max(candidate["importance"], existing["importance"]),
                         ),
                         operator=True,
+                        scope_only_sources=(
+                            set(candidate["scope_refs"]) | set(existing["scope_refs"])
+                        )
+                        - set(candidate["evidence_refs"])
+                        - set(existing["evidence_refs"]),
                     )
                     tx.execute("UPDATE memories SET confidence='operator' WHERE id=?", (result_id,))
                     # 人工重新核实后的文本不再依赖旧版本内容，隐私与遗忘依赖继续保留。
@@ -485,7 +490,9 @@ class MemoryReview:
             disclosure = intersection([candidate["disclosure_scope"], existing["disclosure_scope"]])
             source = self.k.memory._scope_dependency(tx, existing, candidate["id"])
             tx.execute(
-                "INSERT OR IGNORE INTO memory_evidence VALUES(?,?)", (candidate["id"], source["id"])
+                "INSERT OR IGNORE INTO memory_evidence(memory_id,source_id,role) "
+                "VALUES(?,?,'scope')",
+                (candidate["id"], source["id"]),
             )
             tx.execute(
                 "UPDATE memories SET status='pending',superseded_by=NULL,use_scope=?,"
@@ -526,7 +533,9 @@ class MemoryReview:
             disclosure = intersection([candidate["disclosure_scope"], existing["disclosure_scope"]])
             source = self.k.memory._scope_dependency(tx, existing, candidate["id"])
             tx.execute(
-                "INSERT OR IGNORE INTO memory_evidence VALUES(?,?)", (candidate["id"], source["id"])
+                "INSERT OR IGNORE INTO memory_evidence(memory_id,source_id,role) "
+                "VALUES(?,?,'scope')",
+                (candidate["id"], source["id"]),
             )
             tx.execute(
                 "INSERT OR IGNORE INTO memory_derivations(parent_id,child_id,kind) "

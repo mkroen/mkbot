@@ -40,6 +40,8 @@ from mkbot.runtime.clock import Clock, SystemClock
 from mkbot.runtime.commitments import Commitments
 from mkbot.runtime.context import ContextBuilder
 from mkbot.runtime.coordinator import Coordinator
+from mkbot.runtime.diagnostic_contracts import DiagnosticSettings
+from mkbot.runtime.diagnostics import Diagnostics
 from mkbot.runtime.inbox import InboxService
 from mkbot.runtime.lifecycle import Lifecycle
 from mkbot.runtime.outreach import Outreach
@@ -151,6 +153,12 @@ class Kernel:
             self.assets = AssetService(self, data_dir / "assets")
             self.chat = InternalChat(self)
             self.models = ModelGateway(self.lifecycle, self.config, self.budgets)
+            try:
+                self.config.get("diagnostics")
+            except NotFound:
+                self.config.put("diagnostics", DiagnosticSettings().model_dump(), 0)
+            self.diagnostics = Diagnostics(self)
+            self.models.input_capture = self.diagnostics.capture_in
             self.models.image_loader = self.assets.image_data_url
             self.models.context_validator = self.assert_context
             self.plugins = PluginRegistry(self.lifecycle, self.models)
