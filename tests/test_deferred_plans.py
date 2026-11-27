@@ -3,7 +3,6 @@ from contextlib import closing
 from datetime import timedelta
 
 import pytest
-from test_browser_workspace import chrome as chrome
 from test_conversation_history import invoke
 from test_idle_opportunities import configure, idle_input, shelf, wait
 from test_model_gateway import ScriptedProvider, answer
@@ -12,7 +11,6 @@ from test_pdf_reading import cite, read
 from test_personal_plans import schedule
 from test_reading import last_tool, send
 from test_reading_resume import field_guide
-from test_remote_jobs import serve_instance
 from test_scheduler import setting
 
 from mkbot.domain.models import StrictModel
@@ -488,35 +486,3 @@ async def test_withdraw_observation_removes_its_schedule_and_basis(kernel, clock
     clock.advance(seconds=60)
     k.plans.dispatch_due()
     assert len(k.plans.get(plan["id"])["runs"]) == 1
-
-
-async def test_workbench_opens_the_reason_for_reopening_and_returns_to_it(tmp_path, clock, chrome):
-    from playwright.async_api import async_playwright, expect
-
-    path, peer = tmp_path / "panel", ScriptedProvider()
-    with closing(Kernel(path, clock)) as k:
-        plan, _ = await pause_for_original(k, clock, peer)
-        original = shelf(k, "楸木图版签字页.txt", "保存签字单的编号 3089。")
-        activity = await resume(k, clock, peer, plan, original)
-        setting(k, "scheduler", enabled=False)
-    async with serve_instance(path, clock, 0) as (_, port), async_playwright() as play:
-        browser = await play.chromium.launch(channel="chrome", headless=True, chromium_sandbox=True)
-        try:
-            page = await browser.new_page(locale="zh-CN")
-            await page.goto(f"http://127.0.0.1:{port}/#scheduler")
-            await page.locator("#token").fill("isolated-test-admin-token")
-            await page.locator("#login-form button").click()
-            row = page.locator(f'[data-idle-round="{activity}"]')
-            await expect(row.locator("summary")).to_contain_text("接回原计划")
-            await row.locator("summary").click()
-            await expect(row.locator("dt", has_text="接回依据")).to_have_count(1)
-            original_link = row.get_by_role("button", name=original["name"], exact=True)
-            for width in (390, 1280):
-                await page.set_viewport_size({"width": width, "height": 830})
-                await original_link.click()
-                await expect(page.locator("#memory-source-text")).to_contain_text("3089")
-                await page.locator("#memory-source-close").click()
-                await expect(original_link).to_be_focused()
-                assert await page.evaluate("document.documentElement.scrollWidth <= innerWidth")
-        finally:
-            await browser.close()

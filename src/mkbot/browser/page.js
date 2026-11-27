@@ -81,7 +81,7 @@
     return {
       url: location.href,
       title: document.title.slice(0, 180),
-      text: (document.body?.innerText || "").slice(0, 6000),
+      text: (document.body?.innerText || "").slice(0, allowCrossOrigin ? 6000 : 4000),
       scroll_y: Math.round(window.scrollY || 0),
       scroll_height: Math.round(document.documentElement?.scrollHeight || 0),
       controls,

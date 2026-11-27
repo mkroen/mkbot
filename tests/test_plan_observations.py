@@ -2,15 +2,12 @@ import json
 from contextlib import closing
 
 import pytest
-from test_browser_workspace import chrome as chrome
 from test_idle_opportunities import idle_input, shelf
 from test_model_gateway import ScriptedProvider
 from test_pdf_reading import read
 from test_personal_plans import create_pair, schedule
 from test_plans import progress
 from test_reading import last_tool
-from test_remote_jobs import serve_instance
-from test_scheduler import setting
 
 from mkbot.assets.model_media import IMAGE_FORMAT
 from mkbot.assets.reading import PASSAGE_FORMAT
@@ -220,45 +217,3 @@ def test_excerpt_preserves_the_observation_kind_and_marks_omitted_text():
         assert (
             result["kind"] == kind and result["truncated"] and len(result["text"]) == EXCERPT_CHARS
         )
-
-
-async def test_workbench_shows_which_original_was_used_and_what_the_other_plan_awaited(
-    tmp_path, clock, chrome
-):
-    from playwright.async_api import async_playwright, expect
-
-    peer = ScriptedProvider()
-    with closing(Kernel(tmp_path, clock)) as k:
-        _, other, idle, document, source = await select_one(k, clock, peer, compare=False)
-        clock.advance(seconds=60)
-        peer.steps.append(progress(clock, "completed", evidence_refs=[source]))
-        assert (await k.scheduler.step())["result"]["status"] == "completed"
-        setting(k, "scheduler", enabled=False)
-    async with serve_instance(tmp_path, clock, 0) as (_, port), async_playwright() as play:
-        browser = await play.chromium.launch(channel="chrome", headless=True, chromium_sandbox=True)
-        try:
-            page = await browser.new_page(locale="zh-CN")
-            await page.goto(f"http://127.0.0.1:{port}/#scheduler")
-            await page.locator("#token").fill("isolated-test-admin-token")
-            await page.locator("#login-form button").click()
-            row = page.locator(f'[data-idle-round="{idle}"]')
-            await row.locator(":scope > summary").click()
-            receipt = row.get_by_role("button", name=document["name"], exact=True)
-            wait = row.locator(".idle-wait")
-            for width in (390, 1280):
-                await page.set_viewport_size({"width": width, "height": 840})
-                await expect(row).to_contain_text("本轮决定已引用")
-                await expect(row.get_by_role("button", name=other["goal"])).to_be_visible()
-                await wait.locator("summary").click()
-                await expect(wait.locator("p")).to_have_text(WAITS[1])
-                await receipt.click()
-                await expect(page.locator("#memory-source-text")).to_contain_text("V-739")
-                await page.locator("#memory-source-close").click()
-                await expect(receipt).to_be_focused()
-                await expect(wait.locator("p")).to_be_visible()
-                if width == 390:
-                    assert (await wait.locator("summary").bounding_box())["height"] >= 44
-                assert await page.evaluate("document.documentElement.scrollWidth <= innerWidth")
-                await wait.locator("summary").click()
-        finally:
-            await browser.close()

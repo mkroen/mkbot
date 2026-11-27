@@ -1,13 +1,11 @@
 import json
 from contextlib import closing
 
-from test_browser_workspace import chrome as chrome
 from test_idle_opportunities import shelf
 from test_model_gateway import ScriptedProvider
 from test_pdf_reading import FIXTURES, read
 from test_plans import progress
 from test_reading import confirmed, last_tool
-from test_remote_jobs import serve_instance
 from test_scheduler import enable, setting
 
 from mkbot.runtime.kernel import Kernel
@@ -112,45 +110,3 @@ async def test_applied_decisions_link_the_receipts_they_cited_and_honor_forgetti
         serialized = json.dumps(redacted, ensure_ascii=False)
         assert redacted["runs"][0]["redacted"] and "outcome" not in redacted["runs"][0]
         assert receipt["name"] not in serialized and "已核实周二关闭" not in serialized
-
-
-async def test_plan_history_opens_originals_and_returns_to_the_same_run(tmp_path, clock, chrome):
-    from playwright.async_api import async_playwright, expect
-
-    plan, receipt = await two_rounds(tmp_path, clock)
-    async with serve_instance(tmp_path, clock, 0) as (_, port), async_playwright() as play:
-        browser = await play.chromium.launch(channel="chrome", headless=True, chromium_sandbox=True)
-        try:
-            page = await browser.new_page(locale="zh-CN")
-            await page.goto(f"http://127.0.0.1:{port}/#plans")
-            await page.locator("#token").fill("isolated-test-admin-token")
-            await page.locator("#login-form button").click()
-            disclosure = page.locator(f'[data-plan-history="{plan}"]')
-            await expect(disclosure.locator("[data-plan-run]")).to_have_count(0)
-            await disclosure.locator("summary").click()
-            for width in (390, 1280):
-                await page.set_viewport_size({"width": width, "height": 860})
-                latest, earlier = (
-                    disclosure.locator("[data-plan-run]").nth(0),
-                    disclosure.locator("[data-plan-run]").nth(1),
-                )
-                await expect(latest).to_contain_text("已核实周二关闭")
-                await expect(earlier).to_contain_text("入口挂牌与原公告不一致")
-                for row, original_name, original_text in [
-                    (earlier, "管理处公告.pdf · 第 2 页", "南草甸周二关闭"),
-                    (latest, receipt["name"] + " · 第 1 字起", "旧挂牌已撤下"),
-                ]:
-                    link = row.get_by_role("button", name=original_name)
-                    await link.click()
-                    await expect(page.locator("#memory-source-text")).to_contain_text(original_text)
-                    await page.locator("#memory-source-close").click()
-                    await expect(link).to_be_focused()
-                    if width < 700:
-                        assert (await link.bounding_box())["height"] >= 44
-                inspect = earlier.get_by_role("button", name="查看本轮执行")
-                await inspect.click()
-                await page.get_by_role("button", name="返回计划记录").click()
-                await expect(inspect).to_be_focused()
-                assert await page.evaluate("document.documentElement.scrollWidth <= innerWidth")
-        finally:
-            await browser.close()

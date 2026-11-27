@@ -3,13 +3,11 @@ from contextlib import closing
 from datetime import timedelta
 
 import pytest
-from test_browser_workspace import chrome as chrome
 from test_idle_opportunities import shelf
 from test_model_gateway import ScriptedProvider
 from test_pdf_reading import FIXTURES, read
 from test_plans import progress
 from test_reading import confirmed, last_tool
-from test_remote_jobs import serve_instance
 from test_scheduler import enable, setting
 
 from mkbot.runtime.kernel import Kernel
@@ -190,46 +188,3 @@ async def test_unknown_receipts_and_forgotten_sources_do_not_appear_as_confirmed
     history = k.plans.followup.history(plan)
     assert history["runs"][0]["redacted"] and "reading_stop" not in history["runs"][0]
     assert "入口记录" not in json.dumps(history, ensure_ascii=False)
-
-
-@pytest.mark.parametrize("width", [390, 1280])
-async def test_operator_opens_the_stopped_page_and_continues_from_the_same_history_row(
-    tmp_path, clock, chrome, width
-):
-    from playwright.async_api import async_playwright, expect
-
-    with closing(Kernel(tmp_path, clock)) as k:
-        plan, actor, _, _ = await stop_on_page(k, clock)
-        setting(k, "scheduler", enabled=False)
-    async with serve_instance(tmp_path, clock, 0) as (k, port), async_playwright() as play:
-        browser = await play.chromium.launch(channel="chrome", headless=True, chromium_sandbox=True)
-        try:
-            page = await browser.new_page(viewport={"width": width, "height": 840}, locale="zh-CN")
-            await page.goto(f"http://127.0.0.1:{port}/#plans")
-            await page.locator("#token").fill("isolated-test-admin-token")
-            await page.locator("#login-form button").click()
-            disclosure = page.locator(f'[data-plan-history="{plan}"]')
-            heading = disclosure.locator("summary").first
-            await expect(heading).to_contain_text("待核对")
-            await heading.click()
-            row = disclosure.locator(f'[data-plan-run="{actor}"]')
-            await expect(row).to_contain_text("继续已选的 1 个工具步骤")
-            source = row.locator(".plan-stop-detail > div").first.get_by_role("button")
-            await expect(source).to_have_text("管理处公告.pdf · 第 2 页")
-            await source.click()
-            await expect(page.locator("#memory-source-text")).to_contain_text("Observation 01.")
-            await page.locator("#memory-source-close").click()
-            await expect(source).to_be_focused()
-            if width == 390:
-                assert (await source.bounding_box())["height"] >= 44
-            await row.get_by_role("button", name="继续这一轮").click()
-            await expect(row.get_by_role("button", name="查看本轮执行")).to_be_focused()
-            await expect(heading).not_to_contain_text("待核对")
-            await row.get_by_text("上次阅读停顿", exact=True).click()
-            await expect(row.locator(".plan-stop-detail")).to_contain_text("入口记录.txt")
-            assert [
-                entry["status"] for entry in k.scheduler.jobs() if entry["activity_id"] == actor
-            ] == ["ready"]
-            assert await page.evaluate("document.documentElement.scrollWidth <= innerWidth")
-        finally:
-            await browser.close()

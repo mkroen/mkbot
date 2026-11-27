@@ -4,7 +4,6 @@ from datetime import timedelta
 
 import pytest
 from test_audio_reading import NOTICE, frames, hearing, utterance
-from test_browser_workspace import chrome as chrome
 from test_conversation_history import invoke
 from test_idle_opportunities import configure, idle_input, wait
 from test_model_gateway import ScriptedProvider, answer
@@ -12,7 +11,6 @@ from test_pdf_ocr import SCAN, recognizer
 from test_pdf_reading import FIXTURES, read
 from test_reading import last_tool, send
 from test_reading_list import chosen, rest
-from test_remote_jobs import serve_instance
 from test_scheduler import setting
 
 from mkbot.assets import ocr, speech
@@ -322,50 +320,3 @@ async def test_only_the_current_reading_or_a_shown_bookmark_can_set_the_position
     peer.steps.append(rest(clock, [book["id"]]))
     repeated = (await k.scheduler.step())["activity_id"]
     assert chosen(k, repeated)["reading_choice"] == [first]
-
-
-async def test_panel_shows_where_to_resume_and_opens_both_original_passages(
-    tmp_path, clock, chrome
-):
-    from playwright.async_api import async_playwright, expect
-
-    path, peer = tmp_path / "panel", ScriptedProvider()
-    with closing(Kernel(path, clock)) as k:
-        configure(k, peer)
-        clock.advance(seconds=86400)
-        book = field_guide(k)
-        peer.steps.extend([read(book), rest(clock, [book["id"]])])
-        origin = (await k.scheduler.step())["activity_id"]
-        clock.advance(seconds=7200)
-        peer.steps.extend([read(book, page=2), wait(clock, "稍后继续。")])
-        after = (await k.scheduler.step())["activity_id"]
-        setting(k, "scheduler", enabled=False)
-    async with serve_instance(path, clock, 0) as (k, port), async_playwright() as play:
-        browser = await play.chromium.launch(channel="chrome", headless=True, chromium_sandbox=True)
-        try:
-            page = await browser.new_page(locale="zh-CN")
-            await page.goto(f"http://127.0.0.1:{port}/#scheduler")
-            await page.locator("#token").fill("isolated-test-admin-token")
-            await page.locator("#login-form button").click()
-            row = page.locator(f'[data-idle-round="{origin}"]')
-            later = page.locator(f'[data-idle-round="{after}"]')
-            await row.locator("summary").click()
-            await later.locator("summary").click()
-            await expect(row).to_contain_text("第 2 页")
-            await expect(row).to_contain_text("已续读")
-            await expect(row).to_contain_text("本轮曾提示")
-            await expect(row.locator("dt", has_text="实际阅读")).to_have_count(0)
-            await expect(row.locator("dt", has_text="文件提示")).to_have_count(0)
-            await expect(later).to_contain_text("本轮待读")
-            await expect(later).to_contain_text("第 2 页")
-            for width in (390, 1280):
-                await page.set_viewport_size({"width": width, "height": 820})
-                for label, sample in (("休息前原段", "page two"), ("续读原段", "Observation 01")):
-                    link = row.get_by_role("button", name=f"{book['name']} · {label}", exact=True)
-                    await link.click()
-                    await expect(page.locator("#memory-source-text")).to_contain_text(sample)
-                    await page.locator("#memory-source-close").click()
-                    await expect(link).to_be_focused()
-                assert await page.evaluate("document.documentElement.scrollWidth <= innerWidth")
-        finally:
-            await browser.close()

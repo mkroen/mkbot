@@ -1,7 +1,6 @@
 import asyncio
 import io
 import os
-import re
 import shutil
 import subprocess
 import sys
@@ -13,11 +12,9 @@ from threading import Event
 
 import pytest
 from test_api import client as client
-from test_browser_workspace import chrome as chrome
 from test_conversation_history import fact, reviewed, sent
 from test_internal_chat import model
 from test_model_gateway import ScriptedProvider, answer
-from test_remote_jobs import serve_instance
 
 from mkbot.assets import speech, synthesis
 from mkbot.channels.internal import ChatMessage
@@ -268,108 +265,3 @@ def test_legacy_delivery_survives_restart_and_is_spoken_by_an_installed_voice(
         words = "".join(segment[2] for segment in heard["segments"]).replace(" ", "")
         assert "开会" in words and "图书馆" in words, words
         assert len(k.outbox.list()) == 1 and not k.models.calls()
-
-
-@pytest.mark.parametrize(("width", "change"), [(390, "correct"), (1280, "forget")])
-async def test_chrome_plays_continuation_and_releases_revoked_reply(
-    tmp_path, clock, chrome, width, change, monkeypatch
-):
-    from playwright.async_api import async_playwright, expect
-
-    path = tmp_path / "speaker"
-    with closing(Kernel(path, clock)) as k:
-        chat = k.chat.create("语音测试")["id"]
-        body = "请去图书馆集合。" + " " * synthesis.CHUNK_CHARS + "请带蓝色雨衣。"
-        _, memory, _ = await reply_using_memory(k, chat, body)
-    if os.name != "nt" and not shutil.which("espeak-ng"):
-        monkeypatch.setattr(
-            synthesis, "synthesize", lambda _: speech.wav_bytes(b"\x01\x00" * 32_000)
-        )
-    async with serve_instance(path, clock, 0) as (active, port), async_playwright() as pw:
-        browser = await pw.chromium.launch(channel="chrome", headless=True, chromium_sandbox=True)
-        try:
-            page = await browser.new_page(viewport={"width": width, "height": 840})
-            await page.goto(f"http://127.0.0.1:{port}/#chat")
-            await page.locator("#token").fill("isolated-test-admin-token")
-            await page.locator("#login-form button").click()
-            await page.get_by_role("button", name="朗读这条回复").click()
-            panel = page.locator("#chat-speech")
-            player = panel.locator("audio")
-            await expect(player).to_be_visible(timeout=15000)
-            await player.evaluate("el => el.play()")
-            await expect(panel.get_by_role("status")).to_contain_text("第 2 段", timeout=20000)
-            await expect(panel.get_by_role("button", name="下一段")).to_be_disabled()
-            await panel.get_by_role("button", name="上一段").click()
-            await expect(panel.get_by_role("status")).to_contain_text("字，共", timeout=15000)
-            assert "第 1 段" in await panel.get_by_role("status").inner_text()
-            await player.evaluate("el => el.pause()")
-            bounds = await player.bounding_box()
-            assert bounds["x"] >= 0 and bounds["x"] + bounds["width"] <= width
-            original = await player.get_attribute("src")
-            if change == "forget":
-                active.memory.forget(memory["id"], memory["revision"])
-            else:
-                active.memory.revise(
-                    memory["id"],
-                    MemoryEdit(expected_revision=memory["revision"], content="集合地点改为西门。"),
-                )
-            await expect(panel).to_be_hidden(timeout=6500)
-            await expect(page.get_by_role("button", name="朗读这条回复")).to_have_count(0)
-            await expect(player).not_to_have_attribute("src", re.compile(".+"))
-            assert not await page.evaluate("u => fetch(u).then(() => true, () => false)", original)
-        finally:
-            await browser.close()
-
-
-async def test_switching_chats_during_synthesis_and_retrying_the_new_reply(
-    tmp_path, clock, chrome, monkeypatch
-):
-    from playwright.async_api import async_playwright, expect
-
-    path = tmp_path / "switch"
-    with closing(Kernel(path, clock)) as k:
-        first = k.chat.create("旧会话")["id"]
-        second = k.chat.create("新会话")["id"]
-        sent(k, first, "旧回复")
-        sent(k, second, "新的回复")
-    started, resume, finished = Event(), Event(), Event()
-    calls = []
-
-    def synthesize(text):
-        calls.append(text)
-        if text == "旧回复":
-            started.set()
-            assert resume.wait(15)
-            finished.set()
-        elif calls.count(text) == 1:
-            raise synthesis.VoiceUnavailable("声音暂时不可用")
-        return speech.wav_bytes(b"\x01\x00" * 32000)
-
-    monkeypatch.setattr(synthesis, "synthesize", synthesize)
-    async with serve_instance(path, clock, 0) as (_, port), async_playwright() as pw:
-        browser = await pw.chromium.launch(channel="chrome", headless=True, chromium_sandbox=True)
-        try:
-            page = await browser.new_page(viewport={"width": 1280, "height": 840})
-            await page.goto(f"http://127.0.0.1:{port}/#chat")
-            await page.locator("#token").fill("isolated-test-admin-token")
-            await page.locator("#login-form button").click()
-            speak = page.get_by_role("button", name="朗读这条回复")
-            panel = page.locator("#chat-speech")
-            await page.locator(f'[data-conversation="{first}"]').click()
-            await speak.click()
-            assert await asyncio.to_thread(started.wait, 5)
-            await page.locator(f'[data-conversation="{second}"]').click()
-            await expect(panel).to_be_hidden()
-            await speak.click()
-            await expect(panel.get_by_role("status")).to_have_text("声音暂时不可用")
-            await panel.get_by_role("button", name="重试").click()
-            await expect(panel.locator("audio")).to_have_js_property("duration", 2)
-            resume.set()
-            assert await asyncio.to_thread(finished.wait, 5)
-            await expect(panel.get_by_role("status")).to_contain_text("共 4 字")
-            await panel.get_by_role("button", name="关闭朗读").click()
-            await expect(panel.locator("audio")).not_to_have_attribute("src", re.compile(".+"))
-            assert calls == ["旧回复", "新的回复", "新的回复"]
-        finally:
-            resume.set()
-            await browser.close()

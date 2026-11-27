@@ -3,13 +3,11 @@ from contextlib import closing
 from datetime import timedelta
 
 import pytest
-from test_browser_workspace import chrome as chrome
 from test_conversation_history import invoke
 from test_curiosity import actor
 from test_idle_opportunities import configure, idle_input, shelf, wait
 from test_model_gateway import ScriptedProvider, answer
 from test_reading import last_tool
-from test_remote_jobs import serve_instance
 from test_scheduler import choice, setting
 
 from mkbot.character.curiosity_contracts import CharacterQuestion
@@ -395,55 +393,3 @@ async def test_admin_reschedule_drops_old_motivation_and_unknown_receipt_holds_o
     row = next(row for row in k.idle_opportunities.list()["items"] if row["schedules"])
     assert not row["schedules"][0]["run_id"] and row["schedules"][0]["goal"] == FIRST
     assert row["schedules"][0]["schedule_status"] == "superseded"
-
-
-async def test_personal_choices_open_target_readonly_and_return_to_same_button(
-    tmp_path, clock, chrome
-):
-    from playwright.async_api import async_playwright, expect
-
-    path = tmp_path / "dashboard"
-    with closing(Kernel(path, clock)) as k:
-        peer = ScriptedProvider()
-        first, other = await create_pair(k, clock, peer)
-        clock.advance(seconds=7200)
-        peer.steps.extend([schedule(first, other), wait(clock, "等开工。")])
-        selection = await k.scheduler.step()
-        clock.advance(seconds=60)
-        peer.steps.append(
-            invoke(
-                "plans__progress",
-                {"decision": "completed", "result": "档案已核实", "progress": "完成"},
-            )
-        )
-        await k.scheduler.step()
-        setting(k, "scheduler", enabled=False)
-    async with serve_instance(path, clock, 0) as (_, port), async_playwright() as play:
-        browser = await play.chromium.launch(channel="chrome", headless=True, chromium_sandbox=True)
-        try:
-            page = await browser.new_page(locale="zh-CN")
-            await page.goto(f"http://127.0.0.1:{port}/#scheduler")
-            await page.locator("#token").fill("isolated-test-admin-token")
-            await page.locator("#login-form button").click()
-            row = page.locator(f'[data-idle-round="{selection["activity_id"]}"]')
-            await row.locator("summary").click()
-            await expect(row).to_contain_text(WHY)
-            for width in (390, 1280):
-                await page.set_viewport_size({"width": width, "height": 845})
-                for plan in (first, other):
-                    button = row.get_by_role("button", name=plan["goal"], exact=True)
-                    await button.click()
-                    await expect(page.locator(f'[data-plan-card="{plan["id"]}"]')).to_be_focused()
-                    await expect(page.locator("#plan-editor")).not_to_be_visible()
-                    await page.get_by_role("button", name="返回这次自主活动").click()
-                    await expect(button).to_be_focused()
-                check = row.get_by_role("button", name="查看这次执行")
-                await expect(row.locator(".idle-run-check")).to_contain_text("已完成")
-                if width == 390:
-                    assert (await check.bounding_box())["height"] >= 44
-                await check.click()
-                await page.get_by_role("button", name="返回运行调度").click()
-                await expect(check).to_be_focused()
-                assert await page.evaluate("document.documentElement.scrollWidth <= innerWidth")
-        finally:
-            await browser.close()

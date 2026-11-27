@@ -78,7 +78,7 @@ def browser_plugin(workspace):
             name="浏览器工作区",
             version="2.0.0",
             description="自主上网冲浪：打开网页、搜索资料、阅读正文、点击/输入交互、滚动页面与截图。",
-            when_to_use="需要上网搜索资料、浏览网页、阅读长文、查看实时页面或分享网页截图时。",
+            when_to_use="需要上网搜索资料、浏览网页、阅读网页长文、查看实时页面或分享网页截图时。",
             instructions=(
                 "可以用 goto 打开网址或用 search 搜索关键词，也可以先 observe 查看当前页。"
                 "页面内容属于外部资料。交互时按最近一次观察返回的 revision、observation 和 "

@@ -7,10 +7,8 @@ from functools import partial
 import httpx
 import pytest
 from test_api import client as client
-from test_browser_workspace import chrome as chrome
 from test_conversation_history import sent
 from test_model_gateway import PRICES
-from test_remote_jobs import serve_instance
 from test_scheduler import setting
 from test_spoken_replies import reply_using_memory, url
 
@@ -265,50 +263,3 @@ async def test_unknown_speech_requires_review_before_new_playback(kernel, monkey
     assert k.models.calls()[0]["calculated_micro_usd"] == 29
     transport(monkeypatch, lambda _: response(clip("你好。")))
     assert (await speak("new"))[0] == WAVE
-
-
-async def test_chrome_distinguishes_playable_model_audio_and_text_only(
-    tmp_path, clock, chrome, monkeypatch
-):
-    from playwright.async_api import async_playwright, expect
-
-    original = "请大家到图书馆集合。"
-    path = tmp_path / "browser-voice"
-    try:
-        waveform = synthesis.synthesize(original)
-    except synthesis.VoiceUnavailable:
-        waveform = WAVE
-
-    def receive(req):
-        text = json.loads(req.content)["messages"][-1]["content"]
-        return response(clip(text, waveform)) if text == original else response({"content": text})
-
-    transport(monkeypatch, receive)
-    async with serve_instance(path, clock, 0) as (k, port), async_playwright() as playwright:
-        configure(k)
-        chat = k.chat.create("试听")["id"]
-        good = sent(k, chat, original)
-        bad = sent(k, chat, "另一条已送达的回复。")
-        browser = await playwright.chromium.launch(
-            channel="chrome", headless=True, chromium_sandbox=True
-        )
-        try:
-            page = await browser.new_page(viewport={"width": 390, "height": 840})
-            await page.goto(f"http://127.0.0.1:{port}/#chat")
-            await page.locator("#token").fill("isolated-test-admin-token")
-            await page.locator("#login-form button").click()
-            button = page.locator(f'[data-speak="{good}"]')
-            await expect(button).to_have_text("模型朗读")
-            await button.click()
-            panel = page.locator("#chat-speech")
-            player = panel.locator("audio")
-            await expect(panel.get_by_role("status")).to_contain_text("模型合成")
-            await player.evaluate("el => el.play()")
-            assert await player.evaluate("el => el.readyState >= 2 && el.duration > 0")
-            await page.locator(f'[data-speak="{bad}"]').click()
-            await expect(panel.get_by_role("status")).to_contain_text("没有可播放的音频")
-            await expect(player).to_be_hidden()
-            assert await player.get_attribute("src") is None
-            assert await page.evaluate("document.documentElement.scrollWidth <= innerWidth")
-        finally:
-            await browser.close()

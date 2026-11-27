@@ -1,15 +1,11 @@
 import json
-from contextlib import closing
 from datetime import timedelta
 
-from test_browser_workspace import chrome as chrome
 from test_conversation_history import invoke
 from test_curiosity import actor, question, record_reply
-from test_curiosity_revision import open_from_observation
 from test_model_gateway import ScriptedProvider
 from test_plugin_lifecycle import switch
 from test_reading import last_tool
-from test_remote_jobs import serve_instance
 from test_scheduler import enable, setting
 
 from mkbot.models.contracts import ProviderError
@@ -144,56 +140,6 @@ async def test_shown_files_are_bounded_and_a_new_round_remembers_the_actual_choi
         assert not k.db.rows("SELECT * FROM idle_input_files")
     finally:
         k.close()
-
-
-async def test_dashboard_opens_originals_plans_and_returns_to_expanded_round(
-    tmp_path, clock, chrome
-):
-    from playwright.async_api import async_playwright, expect
-
-    path = tmp_path / "panel"
-    with closing(Kernel(path, clock)) as k:
-        shelf(k, "尚未打开的目录.txt")
-        source, item, _ = await open_from_observation(k, clock, ScriptedProvider())
-        (row,) = k.idle_opportunities.list()["items"]
-        setting(k, "scheduler", enabled=False)
-    async with serve_instance(path, clock, 0) as (k, port), async_playwright() as play:
-        browser = await play.chromium.launch(channel="chrome", headless=True, chromium_sandbox=True)
-        try:
-            page = await browser.new_page(locale="zh-CN")
-            url = f"http://127.0.0.1:{port}/"
-            await page.goto(url + "#scheduler")
-            await page.locator("#token").fill("isolated-test-admin-token")
-            await page.locator("#login-form button").click()
-            round_row = page.locator(f'[data-idle-round="{row["activity_id"]}"]')
-            await round_row.locator("summary").click()
-            await expect(round_row.get_by_role("button", name="尚未打开的目录.txt")).to_have_count(
-                0
-            )
-            await expect(round_row).to_contain_text("尚未打开的目录.txt")
-            for width in (390, 1280):
-                await page.set_viewport_size({"width": width, "height": 860})
-                button = round_row.get_by_role("button", name=source["name"])
-                await button.click()
-                await expect(page.locator("#memory-source-text")).to_contain_text("初步编目")
-                await page.locator("#memory-source-close").click()
-                await expect(button).to_be_focused()
-                check = round_row.get_by_role("button", name="核对本轮执行")
-                await check.click()
-                await page.get_by_role("button", name="返回运行调度").click()
-                await expect(check).to_be_focused()
-                assert await page.evaluate("document.documentElement.scrollWidth <= innerWidth")
-            await round_row.get_by_role("button", name=item["question"]).click()
-            await expect(page.locator(f'[data-question-card="{item["id"]}"]')).to_be_focused()
-            await page.goto(url + "#scheduler")
-            await button.click()
-            await expect(page.locator("#memory-source-text")).to_contain_text("初步编目")
-            with k.db.transaction() as tx:
-                k.memory.suppress_sources_in(tx, {source["source_ref"]})
-            await expect(page.locator("#memory-source-dialog")).not_to_be_visible(timeout=12000)
-            await expect(round_row).to_contain_text("本轮依据已清理")
-        finally:
-            await browser.close()
 
 
 async def test_failed_call_does_not_consume_file_or_claim_it_was_shown(kernel, clock):

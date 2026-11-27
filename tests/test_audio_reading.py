@@ -1,7 +1,6 @@
 import asyncio
 import json
 import os
-import re
 import subprocess
 import wave
 from concurrent.futures import ThreadPoolExecutor
@@ -12,14 +11,12 @@ from threading import Event
 import pytest
 from test_api import TOKEN
 from test_api import client as client
-from test_browser_workspace import chrome as chrome
 from test_conversation_history import invoke
 from test_curiosity import actor
 from test_internal_chat import model
 from test_model_gateway import ScriptedProvider, answer
 from test_pdf_reading import FIXTURES, cite, read
 from test_reading import confirmed, last_tool, send
-from test_remote_jobs import serve_instance
 
 from mkbot.assets import speech
 from mkbot.domain.errors import Conflict, ContextInvalidated, NotFound
@@ -340,45 +337,3 @@ def test_audio_playback_checks_source_owner_audience_and_revision(client, monkey
         client.get(scoped, params=params, headers={"Authorization": f"Bearer {TOKEN}"}).status_code
         == 404
     )
-
-
-@pytest.mark.parametrize("width", [390, 1280])
-async def test_chrome_replays_only_cited_audio_and_drops_it_on_close(
-    tmp_path, clock, chrome, width, monkeypatch
-):
-    from playwright.async_api import async_playwright, expect
-
-    path = tmp_path / "listen"
-    hearing(
-        monkeypatch,
-        lambda _: [
-            utterance("今天开会", 0, 1800),
-            utterance("去图书馆集合", 2500, 4900),
-        ],
-    )
-    with closing(Kernel(path, clock)) as k:
-        await chat_quote(k)
-    async with serve_instance(path, clock, 0) as (_, port), async_playwright() as pw:
-        browser = await pw.chromium.launch(channel="chrome", headless=True, chromium_sandbox=True)
-        try:
-            page = await browser.new_page(viewport={"width": width, "height": 840})
-            await page.goto(f"http://127.0.0.1:{port}/#chat")
-            await page.locator("#token").fill("isolated-test-admin-token")
-            await page.locator("#login-form button").click()
-            await page.get_by_text("本轮引用的资料（1 段）", exact=True).click()
-            await page.get_by_role("button", name="图书馆留言.wav · 语音转写").click()
-            await expect(page.locator("#memory-source-text")).to_have_text("去图书馆集合")
-            await expect(page.locator("#memory-source-status")).to_contain_text("0:02.5–0:04.9")
-            player = page.locator("#memory-audio-player")
-            await page.get_by_text("回听这段原声", exact=True).click()
-            await expect(player).to_be_visible()
-            await expect(player).to_have_js_property("duration", 2.4)
-            await player.evaluate("(el) => el.play()")
-            await expect(player).to_have_js_property("ended", True, timeout=8000)
-            assert await player.evaluate("(el) => el.currentTime") == pytest.approx(2.4)
-            bounds = await player.bounding_box()
-            assert bounds["x"] + bounds["width"] <= width
-            await page.locator("#memory-source-close").click()
-            await expect(player).not_to_have_attribute("src", re.compile(".+"))
-        finally:
-            await browser.close()

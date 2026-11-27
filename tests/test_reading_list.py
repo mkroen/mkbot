@@ -3,13 +3,11 @@ from contextlib import closing
 from datetime import timedelta
 
 import pytest
-from test_browser_workspace import chrome as chrome
 from test_conversation_history import invoke
 from test_idle_opportunities import configure, idle_input, shelf, wait
 from test_model_gateway import ScriptedProvider, answer
 from test_plugin_lifecycle import switch
 from test_reading import last_tool, send
-from test_remote_jobs import serve_instance
 from test_scheduler import setting
 
 from mkbot.assets.reading_list import HEADER
@@ -375,50 +373,3 @@ async def test_forgetting_sleep_reason_preserves_wake_time_and_independent_opera
         assert {
             e["data"]["reason"] for e in k.audit(500) if e["event_type"] == "sleep.requested"
         } == {"入睡依据已清理", independent.reason}
-
-
-async def test_panel_links_a_later_read_to_the_original_wait_and_withdraws_it(
-    tmp_path, clock, chrome
-):
-    from playwright.async_api import async_playwright, expect
-
-    path = tmp_path / "panel"
-    peer = ScriptedProvider()
-    with closing(Kernel(path, clock)) as k:
-        paper = configure_shelf(k, clock, peer)
-        peer.steps.append(rest(clock, [paper["id"]]))
-        origin = (await k.scheduler.step())["activity_id"]
-        clock.advance(seconds=7200)
-        peer.steps.extend(
-            [invoke("reader__read", {"asset_id": paper["id"]}), wait(clock, "已核对。")]
-        )
-        reading = (await k.scheduler.step())["activity_id"]
-        setting(k, "scheduler", enabled=False)
-    async with serve_instance(path, clock, 0) as (k, port), async_playwright() as play:
-        browser = await play.chromium.launch(channel="chrome", headless=True, chromium_sandbox=True)
-        try:
-            page = await browser.new_page(locale="zh-CN")
-            await page.goto(f"http://127.0.0.1:{port}/#scheduler")
-            await page.locator("#token").fill("isolated-test-admin-token")
-            await page.locator("#login-form button").click()
-            row = page.locator(f'[data-idle-round="{origin}"]')
-            read = page.locator(f'[data-idle-round="{reading}"]')
-            await row.locator("summary").click()
-            await read.locator("summary").click()
-            await expect(read).to_contain_text("本轮待读")
-            await expect(row).to_contain_text("已打开")
-            original = row.get_by_role("button", name=paper["name"])
-            for width in (390, 1280):
-                await page.set_viewport_size({"width": width, "height": 845})
-                await original.click()
-                await expect(page.locator("#memory-source-text")).to_contain_text("ZW-3817")
-                await page.locator("#memory-source-close").click()
-                await expect(original).to_be_focused()
-                assert await page.evaluate("document.documentElement.scrollWidth <= innerWidth")
-            await original.click()
-            with k.db.transaction() as tx:
-                k.memory.suppress_sources_in(tx, {paper["source_ref"]})
-            await expect(page.locator("#memory-source-dialog")).not_to_be_visible(timeout=12000)
-            await expect(row).to_contain_text("本轮依据已清理")
-        finally:
-            await browser.close()

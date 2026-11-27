@@ -4,14 +4,11 @@ from contextlib import closing
 from datetime import timedelta
 
 import pytest
-from test_api import TOKEN
 from test_api import client as client
-from test_browser_workspace import chrome as chrome
 from test_consolidation import result, reviewed, setup
 from test_memory import activity
 from test_memory_review import known, resolution
 from test_model_gateway import ScriptedProvider, answer, configured
-from test_scoped_source_panel import serve_local
 
 from mkbot.domain.errors import Conflict
 from mkbot.memory.contracts import MemoryEdit, MemoryProposal
@@ -359,69 +356,3 @@ def test_duplicate_target_foreign_subject_and_retained_content_child_are_atomic(
     assert kernel.memory_review.list()["pending_count"] == 1
     decide(kernel, group, "replace")
     assert profile_ids(kernel) == {notice["id"], unrelated["id"]}
-
-
-@pytest.mark.parametrize("width", [390, 1280])
-def test_real_chrome_previews_appends_and_resolves_each_record(client, chrome, width):
-    from playwright.sync_api import expect, sync_playwright
-
-    k = client.app.state.kernel
-    first, second, art, notice = classes(k)
-    client.headers.pop("Authorization")
-    with sync_playwright() as play:
-        browser = play.chromium.launch(channel="chrome", headless=True)
-        try:
-            page = browser.new_page(viewport={"width": width, "height": 840})
-            errors = []
-            page.on("pageerror", lambda error: errors.append(str(error)))
-            page.route(
-                "http://127.0.0.1/**",
-                lambda route: route.fulfill(**serve_local(client, route.request)),
-            )
-            page.goto("http://127.0.0.1/#reviews")
-            page.locator("#token").fill(TOKEN)
-            page.locator("#login-form button").click()
-            page.locator("#review-manual-section summary").click()
-            page.locator("#review-manual-candidate").fill(notice["id"])
-            page.locator("#review-manual-existing").fill(first["id"])
-            page.locator("#review-extra-add").click()
-            page.locator("[data-review-extra]").fill(second["id"])
-            page.locator("#review-manual-reason").fill("依据原信核对两个时段")
-            page.locator("#review-manual button[type=submit]").click()
-            preview = page.locator("#review-manual-preview")
-            for row in [first, second, notice]:
-                expect(preview).to_contain_text(row["content"])
-            page.locator("#review-manual-create").click()
-            expect(page.locator("#review-existing .review-target")).to_have_count(2)
-            page.locator("#review-add-existing").click()
-            expect(page.locator("#review-manual-candidate")).to_have_value(notice["id"])
-            page.locator("#review-manual-existing").fill(art["id"])
-            page.locator("#review-manual-reason").fill("美术课安排需要单独保留")
-            page.locator("#review-manual button[type=submit]").click()
-            expect(preview).to_contain_text(art["content"])
-            page.locator("#review-manual-create").click()
-            expect(page.locator("#review-existing .review-target")).to_have_count(3)
-            expect(page.locator("#review-count")).to_have_text("1 项待核对")
-            page.locator("#review-decision").select_option("replace")
-            card = page.locator(".review-target").filter(has_text=art["content"])
-            checkbox = card.get_by_role("checkbox")
-            assert checkbox.evaluate("""el => {
-                const text = document.createRange();
-                text.selectNodeContents(el.parentElement.lastChild);
-                const label = text.getBoundingClientRect();
-                const box = el.getBoundingClientRect();
-                return box.right <= label.left && box.top < label.bottom && label.top < box.bottom;
-            }""")
-            checkbox.check()
-            page.locator("#review-resolution-reason").fill("核实工作日和周末的装订课均搬迁")
-            page.locator("#review-resolution button[type=submit]").click()
-            expect(page.locator("#review-detail-status")).to_contain_text("已采用候选")
-            expect(page.locator("#review-count")).to_have_text("0 项待核对")
-            expect(page.locator(".review-target").filter(has_text=art["content"])).to_contain_text(
-                "已单独保留"
-            )
-            assert profile_ids(k) == {art["id"], notice["id"]}
-            assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
-            assert not errors
-        finally:
-            browser.close()

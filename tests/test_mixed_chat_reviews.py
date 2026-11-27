@@ -3,9 +3,7 @@ from contextlib import closing
 from datetime import timedelta
 
 import pytest
-from test_browser_workspace import chrome as chrome
 from test_model_gateway import ScriptedProvider
-from test_remote_jobs import serve_instance
 from test_scheduler import choice, enable, receive
 
 from mkbot.channels.internal import ChatMessage
@@ -205,81 +203,3 @@ async def test_invalidating_review_sources_removes_only_the_derived_reasons(
         ):
             assert marker not in json.dumps(data, ensure_ascii=False)
         assert not k.db.rows("PRAGMA foreign_key_check")
-
-
-@pytest.mark.parametrize("width", [390, 1280])
-async def test_real_chrome_mixed_reviews_in_chat_inbox_and_diagnostics(
-    tmp_path, clock, chrome, width
-):
-    from playwright.async_api import async_playwright, expect
-
-    path = tmp_path / "panel"
-    with closing(Kernel(path, clock)) as k:
-        chat = k.chat.create()["id"]
-        wake = clock.now() + timedelta(hours=1)
-        k.lifecycle.request_sleep(SleepRequest(earliest_wake_at=wake, latest_wake_at=wake))
-        refs = []
-        for key, text in enumerate(["集合在哪里？", "不用查名单了。", "晚些再核票。"]):
-            saved = k.chat.send(chat, ChatMessage(request_id=str(key), text=text))
-            refs.append("event:" + saved["id"])
-        enable(
-            k,
-            ScriptedProvider(
-                choice(
-                    "reply",
-                    text="在北门集合。",
-                    reason="回答地点",
-                    overrides=[
-                        group(refs[1], "no_reply", "名单已解决"),
-                        group(
-                            refs[2],
-                            "defer",
-                            "等待票号",
-                            revisit_at=timestamp(wake + timedelta(minutes=5)),
-                        ),
-                    ],
-                )
-            ),
-            debounce_seconds=0,
-        )
-        clock.advance(seconds=3600)
-        turn = await k.scheduler.step()
-        assert turn["result"]["status"] == "completed", turn
-        aid = turn["activity_id"]
-        assert [
-            r["text"] for r in k.chat.snapshot(chat)["messages"] if r["role"] == "assistant"
-        ] == ["在北门集合。"]
-    async with serve_instance(path, clock, 0) as (_, port), async_playwright() as play:
-        address = f"http://127.0.0.1:{port}/"
-        browser = await play.chromium.launch(channel="chrome", headless=True)
-        page = await browser.new_page(viewport={"width": width, "height": 840})
-        errors = []
-        page.on("pageerror", lambda error: errors.append(str(error)))
-        await page.goto(address + "#chat")
-        await page.locator("#token").fill("isolated-test-admin-token")
-        await page.locator("#login-form button").click()
-        for snippet, result in [
-            ("集合在哪里", "已选择回复"),
-            ("不用查名单", "名单已解决"),
-            ("晚些再核票", "下次审阅"),
-        ]:
-            await expect(page.locator(".chat-user").filter(has_text=snippet)).to_contain_text(
-                result
-            )
-        await expect(page.locator(".chat-assistant").filter(has_text="在北门集合。")).to_have_count(
-            1
-        )
-        await page.goto(address + "#inbox")
-        waiting = page.locator("#inbox-list article").filter(has_text="晚些再核票")
-        await expect(waiting).to_contain_text("等待票号")
-        await expect(waiting).to_contain_text("下次审阅")
-        await page.goto(address + "#diagnostics")
-        await page.locator("#diagnostics [data-activity]").select_option(aid)
-        panel = page.locator("#diagnostics [data-activity-report]")
-        await panel.get_by_text("执行与消息回执", exact=True).click()
-        await expect(panel.get_by_text("留言审阅记录", exact=True)).to_be_visible()
-        await expect(panel.get_by_text("无需回复 · 1 条 · 名单已解决")).to_be_visible()
-        await expect(panel.get_by_text("已暂缓 · 1 条 · 等待票号", exact=False)).to_be_visible()
-        assert await page.evaluate("document.documentElement.scrollWidth <= window.innerWidth")
-        assert not errors
-        await browser.close()

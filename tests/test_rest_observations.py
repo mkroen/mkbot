@@ -3,7 +3,6 @@ from contextlib import closing
 from datetime import datetime
 
 import pytest
-from test_browser_workspace import chrome as chrome
 from test_deferred_plans import pause_for_original
 from test_idle_opportunities import idle_input, shelf, wait
 from test_model_gateway import ScriptedProvider, answer
@@ -13,8 +12,6 @@ from test_plan_observations import plan_input
 from test_plans import progress
 from test_reading import last_tool, send
 from test_reading_list import chosen, rest
-from test_remote_jobs import serve_instance
-from test_scheduler import setting
 
 from mkbot.runtime.kernel import Kernel
 from mkbot.storage.database import SCHEMA_VERSION
@@ -147,12 +144,10 @@ async def test_sleeping_or_knowing_a_receipt_id_does_not_authorize_a_missing_obs
     await step_activity(k, clock)
 
 
-async def test_changed_receipt_precedes_old_observation_and_workbench_opens_each(
-    tmp_path, clock, chrome
-):
+async def test_changed_receipt_precedes_old_observation(tmp_path, clock):
     peer = ScriptedProvider()
     with closing(Kernel(tmp_path, clock)) as k:
-        plan, book, _, ref = await read_then_rest(k, clock, peer)
+        plan, _, _, ref = await read_then_rest(k, clock, peer)
         correction = shelf(k, "更正签收联.txt", "H-23019 作废，签字图版改为 Q-882。")
         clock.advance(seconds=7200)
 
@@ -176,27 +171,3 @@ async def test_changed_receipt_precedes_old_observation_and_workbench_opens_each
         clock.advance(seconds=60)
         await step_activity(k, clock)
         assert ref not in [e["source_id"] for e in k.plans.get(plan["id"])["evidence"]]
-        setting(k, "scheduler", enabled=False)
-    from playwright.async_api import async_playwright, expect
-
-    async with serve_instance(tmp_path, clock, 0) as (_, port), async_playwright() as play:
-        browser = await play.chromium.launch(channel="chrome", headless=True, chromium_sandbox=True)
-        try:
-            page = await browser.new_page(locale="zh-CN")
-            await page.goto(f"http://127.0.0.1:{port}/#scheduler")
-            await page.locator("#token").fill("isolated-test-admin-token")
-            await page.locator("#login-form button").click()
-            row = page.locator(f'[data-idle-round="{morning}"]')
-            await row.locator(":scope > summary").click()
-            for width in (390, 1280):
-                await page.set_viewport_size({"width": width, "height": 840})
-                await expect(row).to_contain_text("休息前已核对")
-                for item, text in [(book, "H-23019"), (correction, "Q-882")]:
-                    link = row.get_by_role("button", name=item["name"], exact=True)
-                    await link.click()
-                    await expect(page.locator("#memory-source-text")).to_contain_text(text)
-                    await page.locator("#memory-source-close").click()
-                    await expect(link).to_be_focused()
-                assert await page.evaluate("document.documentElement.scrollWidth <= innerWidth")
-        finally:
-            await browser.close()

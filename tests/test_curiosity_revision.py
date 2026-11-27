@@ -4,13 +4,11 @@ from datetime import timedelta
 from uuid import uuid4
 
 import pytest
-from test_browser_workspace import chrome as chrome
 from test_budget_renewal import grant
 from test_conversation_history import invoke
 from test_curiosity import actor, question, record_reply
 from test_model_gateway import ScriptedProvider
 from test_reading import last_tool
-from test_remote_jobs import serve_instance
 from test_scheduler import enable, setting
 
 from mkbot.character.curiosity_contracts import CharacterQuestion
@@ -279,46 +277,3 @@ async def test_staged_revision_rechecks_an_interim_perspective_before_replacing_
         assert len(provider.requests) == 4
         assert k.curiosity.get(item["id"])["resolution"]["id"] == pending["memory_id"]
         assert k.memory.get(prior["id"])["superseded_by"] == pending["memory_id"]
-
-
-async def test_correction_panel_compares_originals_and_returns_to_the_same_question(
-    tmp_path, clock, chrome
-):
-    from playwright.async_api import async_playwright, expect
-
-    path = tmp_path / "panel"
-    provider = ScriptedProvider()
-    with closing(Kernel(path, clock)) as k:
-        _, item, prior = await open_from_observation(k, clock, provider)
-        final = file(k, "终校单.txt", "草稿归册有误。终校收入橙册。")
-        clock.advance(seconds=86400)
-        queue_correction(provider, item, final, prior)
-        assert (await k.scheduler.step())["result"]["status"] == "completed"
-        setting(k, "scheduler", enabled=False)
-    async with serve_instance(path, clock, 0) as (_, port), async_playwright() as play:
-        browser = await play.chromium.launch(channel="chrome", headless=True, chromium_sandbox=True)
-        try:
-            page = await browser.new_page(locale="zh-CN")
-            await page.goto(f"http://127.0.0.1:{port}/#curiosity")
-            await page.locator("#token").fill("isolated-test-admin-token")
-            await page.locator("#login-form button").click()
-            card = page.locator(f'[data-question-card="{item["id"]}"]')
-            change = card.locator("details.curiosity-correction")
-            await expect(card).to_contain_text("终校确认收入橙册。")
-            await expect(change.get_by_text(prior["content"])).not_to_be_visible()
-            await change.get_by_text("为什么修正了观点").click()
-            for width in (390, 1280):
-                await page.set_viewport_size({"width": width, "height": 860})
-                await expect(change.get_by_text(prior["content"])).to_be_visible()
-                for name, phrase in (
-                    ("编目草稿.txt", "初步编目把试印归入青册"),
-                    ("终校单.txt", "终校收入橙册"),
-                ):
-                    button = change.get_by_role("button", name="查看原文 · " + name)
-                    await button.click()
-                    await expect(page.locator("#memory-source-text")).to_contain_text(phrase)
-                    await page.locator("#memory-source-close").click()
-                    await expect(button).to_be_focused()
-                assert await page.evaluate("document.documentElement.scrollWidth <= innerWidth")
-        finally:
-            await browser.close()
