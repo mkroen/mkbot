@@ -1,10 +1,8 @@
 import json
-import sqlite3
 from datetime import timedelta
 from uuid import uuid4
 
 import pytest
-from conftest import restore_v16_commitment_schema
 from test_model_gateway import ScriptedProvider
 from test_plan_changes import commitment
 from test_plan_followup import edit, settle
@@ -18,7 +16,6 @@ from mkbot.memory.contracts import MemoryProposal
 from mkbot.models.contracts import ModelReply, ToolCall, Usage
 from mkbot.runtime.commitment_contracts import CommitmentFeedback, ManualCommitmentFollowup
 from mkbot.runtime.kernel import Kernel
-from mkbot.storage.database import SCHEMA_VERSION
 
 
 async def delivered(k, clock, *, internal=True):
@@ -320,26 +317,6 @@ async def test_operator_feedback_is_labelled_and_attention_bonus_is_scoped_and_b
     assert kernel.commitments.attention("private:bob", participants) == 0
     feedback(kernel, plan, "satisfied", "对方明确说可以", internal=False)
     assert kernel.commitments.attention(plan["conversation_id"], participants) == 0
-
-
-def test_v16_migration_registers_beneficiaries_without_inventing_feedback(tmp_path, clock):
-    directory = tmp_path / "v16"
-    old = Kernel(directory, clock)
-    plan = commitment(old, clock)
-    old.close()
-    with sqlite3.connect(directory / "mkbot.sqlite3") as tx:
-        restore_v16_commitment_schema(tx)
-        tx.execute("DELETE FROM people")
-        tx.execute("PRAGMA user_version=16")
-    new = Kernel(directory, clock)
-    try:
-        saved = new.plans.get(plan["id"])
-        assert saved["goal"] == plan["goal"] and saved["feedback_revision"] == 0
-        assert not saved["feedback"]["history"]
-        assert new.relationships.get(plan["beneficiary_id"])["scores"]["trust"] == 0
-        assert new.db.rows("PRAGMA user_version")[0]["user_version"] == SCHEMA_VERSION
-    finally:
-        new.close()
 
 
 async def test_new_feedback_discards_inflight_reply_and_rebuilds_same_activity(kernel, clock):

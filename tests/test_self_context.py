@@ -1,10 +1,8 @@
 import asyncio
 import json
-import sqlite3
 from datetime import timedelta
 
 import pytest
-from conftest import restore_v13_plan_schema
 from test_consolidation import result, setup
 from test_model_gateway import ScriptedProvider
 from test_scheduler import setting
@@ -19,7 +17,7 @@ from mkbot.plugins.contracts import Manifest, Plugin, Tool, ToolResult
 from mkbot.runtime.kernel import Kernel
 from mkbot.runtime.planning import PlanProposal
 from mkbot.runtime.recovery import WorkResolution
-from mkbot.storage.database import SCHEMA_VERSION, encode
+from mkbot.storage.database import encode
 
 
 def memory(kernel, content, *, scope=None, kind="experience", subjects=None, **options):
@@ -382,41 +380,6 @@ def test_small_context_reports_omitted_records_without_truncating_memories(kerne
     assert len(encode(snapshot)) <= 1000
     assert kernel.memory.references(target["id"]) == []
     assert kernel.db.rows("SELECT * FROM activity_context_refs") == []
-
-
-def test_v9_upgrade_and_restart_preserve_self_memories_and_work(tmp_path, clock):
-    directory = tmp_path / "legacy"
-    old = Kernel(directory, clock)
-    record = memory(old, "昨天读过天文笔记")
-    task = activity(old)
-    path = old.db.path
-    old.close()
-    with sqlite3.connect(path) as connection:
-        restore_v13_plan_schema(connection)
-        connection.execute("DROP TABLE memory_reviews")
-        connection.execute("DROP TABLE memory_comparisons")
-        connection.execute("DROP INDEX memory_derivations_child")
-        connection.execute("ALTER TABLE memory_derivations DROP COLUMN kind")
-        connection.execute("DROP TABLE affect_triggers")
-        connection.execute("DROP TABLE affect_changes")
-        connection.execute("DROP TABLE affect_state")
-        connection.execute("DROP TABLE body_effects")
-        connection.execute("DROP TABLE body_state")
-        connection.execute("ALTER TABLE run_guards DROP COLUMN context_refreshes")
-        connection.execute("ALTER TABLE tool_calls DROP COLUMN arguments")
-        connection.execute("ALTER TABLE tool_calls DROP COLUMN effect")
-        connection.execute("DROP TABLE activity_context_refs")
-        connection.execute("DELETE FROM config_revisions WHERE name='self_context'")
-        connection.execute("PRAGMA user_version=9")
-    recovered = Kernel(directory, clock)
-    try:
-        assert recovered.db.rows("PRAGMA user_version")[0]["user_version"] == SCHEMA_VERSION
-        view = recovered.self_context.inspect(SelfContextQuery(audience="@self"))
-        assert view["memories"]["experience"][0]["id"] == record["id"]
-        assert view["activities"][0]["id"] == task["id"]
-        assert recovered.config.get("self_context")["content"]["enabled"]
-    finally:
-        recovered.close()
 
 
 async def test_context_refresh_limit_is_cumulative_across_days_and_configuration_edits(

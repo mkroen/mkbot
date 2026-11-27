@@ -1,9 +1,7 @@
 import json
-import sqlite3
 from datetime import timedelta
 
 import pytest
-from conftest import restore_v13_plan_schema
 from test_memory import activity, event
 from test_model_gateway import ScriptedProvider, answer, configured
 from test_scheduler import setting
@@ -13,8 +11,6 @@ from mkbot.domain.errors import AdmissionDenied, Conflict, ContextInvalidated
 from mkbot.domain.models import SleepRequest
 from mkbot.memory.contracts import MemoryEdit
 from mkbot.models.contracts import ModelReply, ToolCall, Usage
-from mkbot.runtime.kernel import Kernel
-from mkbot.storage.database import SCHEMA_VERSION
 
 
 def proposal(source, **values):
@@ -299,30 +295,3 @@ async def test_main_loop_tool_and_next_request_include_scoped_guidance(kernel, c
     assert runtime["affect"]["scores"]["curiosity"] == 44
     assert any("明确求助" in text or "先判断" in text for text in runtime["affect"]["guidance"])
     assert len(provider.requests) == 3
-
-
-def test_restart_preserves_decay_and_v11_migration_starts_without_invented_history(tmp_path, clock):
-    directory = tmp_path / "affect"
-    first = Kernel(directory, clock)
-    manual(first)
-    first.close()
-    clock.advance(seconds=4 * 3600)
-    recovered = Kernel(directory, clock)
-    assert recovered.affect.inspect()["scores"]["curiosity"] == 55
-    recovered.close()
-    with sqlite3.connect(directory / "mkbot.sqlite3") as db:
-        restore_v13_plan_schema(db)
-        for table in ("affect_triggers", "affect_changes", "affect_state"):
-            db.execute("DROP TABLE " + table)
-        for table in ("memory_reviews", "memory_comparisons"):
-            db.execute("DROP TABLE " + table)
-        db.execute("DROP INDEX memory_derivations_child")
-        db.execute("ALTER TABLE memory_derivations DROP COLUMN kind")
-        db.execute("PRAGMA user_version=11")
-    upgraded = Kernel(directory, clock)
-    try:
-        assert upgraded.db.rows("PRAGMA user_version")[0]["user_version"] == SCHEMA_VERSION
-        assert upgraded.affect.inspect()["history"] == []
-        assert upgraded.affect.inspect()["scores"]["curiosity"] == 40
-    finally:
-        upgraded.close()

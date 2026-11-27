@@ -16,9 +16,22 @@ class ContextInvalidated(MkbotError):
 class StaleActivityContext(ContextInvalidated):
     """活动进度改变，需要刷新资料；已经确认的执行结果仍然成立。"""
 
-    def __init__(self, owner_id: str):
-        super().__init__("引用的活动近况已变化，需要更新上下文后继续")
+    def __init__(self, owner_id: str, reason: str = "引用的活动近况已变化，需要更新上下文后继续"):
+        super().__init__(reason)
         self.owner_id = owner_id
+
+
+class StaleMemoryContext(StaleActivityContext):
+    def __init__(self, owner_id: str):
+        super().__init__(owner_id, "引用的记忆已更正或到期，需要刷新资料后继续")
+
+
+class ObsoleteChatRequest(ContextInvalidated):
+    """原聊天请求已过期、被接管或有更新的来信。已确认的操作仍是历史。"""
+
+    def __init__(self, reason: str, *, expired: bool = False):
+        super().__init__(reason)
+        self.expired = expired
 
 
 class ActivityYield(MkbotError):
@@ -31,6 +44,10 @@ class Conflict(MkbotError):
 
 class AdmissionDenied(MkbotError):
     pass
+
+
+class NoProgress(AdmissionDenied):
+    """在同一任务中反复使用相同的结果。"""
 
 
 class BudgetExceeded(AdmissionDenied):

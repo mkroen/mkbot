@@ -1,0 +1,21 @@
+[build-system]
+requires = ["hatchling>=1.26"]
+build-backend = "hatchling.build"
+
+[project]
+name = "mkbot-channel-onebot"
+version = "0.1.0"
+description = "OneBot v11 HTTP channel plugin for mkbot."
+requires-python = ">=3.12"
+dependencies = [
+  "mkbot",
+  "fastapi>=0.115,<1",
+  "httpx>=0.27,<1",
+  "pydantic>=2.9,<3",
+]
+
+[project.entry-points."mkbot.channels"]
+onebot = "mkbot_channel_onebot:OneBotChannel"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/mkbot_channel_onebot"]

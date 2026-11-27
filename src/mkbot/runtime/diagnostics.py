@@ -6,13 +6,19 @@ import json
 from datetime import datetime, timedelta
 from hashlib import sha256
 
+from mkbot.assets.reading_list import HEADER as READING_LIST_HEADER
 from mkbot.domain.errors import ContextInvalidated, NotFound, StaleActivityContext
+from mkbot.memory.prompt import RECALL_HEADER
 from mkbot.models.http_chat import ALLOWED_PARAMETERS
+from mkbot.runtime import chat_media
 from mkbot.runtime.clock import timestamp
 from mkbot.runtime.diagnostic_contracts import DiagnosticSettings
+from mkbot.runtime.idle_opportunities import HEADER as IDLE_HEADER
+from mkbot.runtime.idle_opportunities import QUESTIONS
 from mkbot.storage.database import encode
 
 PARTS = {
+    "reading_list": "自己留下的待读原件",
     "system": "角色与能力说明",
     "rules": "运行规则",
     "persona": "人格配置",
@@ -26,12 +32,21 @@ PARTS = {
     "questions": "兴趣与问题",
     "self": "自我近况",
     "memory": "话题记忆",
+    "memory_recall": "记忆选入与同源合并",
     "history": "已送达的历史回复",
+    "conversation_summary": "早期会话节选与更正",
+    "reading": "可用阅读资料",
+    "idle_opportunity": "上次空闲安排与书架新线索",
     "conversation": "会话原始记录",
     "images": "图片引用",
+    "vision_observation": "视觉模型识读",
+    "audio_windows": "来信录音与原声范围",
+    "hearing_observation": "听音模型识读",
+    "media_observation": "图像与录音识读",
     "model_response": "此前模型的可见返回",
     "tool_result": "工具结果",
     "confirmed_tools": "恢复时保留的工具回执",
+    "compacted_tools": "压缩后的工具回执",
     "external_input": "外部调用提供的消息",
     "maintenance": "记忆整理资料",
     "tools": "可调用工具定义",
@@ -42,13 +57,20 @@ PREFIXES = (
     ("当前受众的人物资料：", "relationships"),
     ("outreach_targets（", "targets"),
     ("当前受众可用的目标与进度资料：", "plans"),
-    ("当前受众可用的兴趣与问题：", "questions"),
+    (QUESTIONS, "questions"),
+    (IDLE_HEADER, "idle_opportunity"),
+    (READING_LIST_HEADER, "reading_list"),
     ("角色自己的近况资料：", "self"),
     ("可用于当前会话的记忆资料", "memory"),
+    (RECALL_HEADER, "memory_recall"),
     ("当前受众可用的人物关系与边界资料：", "relationships"),
     ("角色此前已确认送达的回复资料", "history"),
+    ("较早会话的历史节选", "conversation_summary"),
+    ("当前受众有可查找和继续阅读的文件。", "reading"),
+    ("当前受众已提供阅读资料。", "reading"),
     ("当前会话的最近记录：", "conversation"),
     ("本轮提供的图片，顺序如下：", "images"),
+    ("本轮录音", "audio_windows"),
 )
 
 
@@ -80,11 +102,24 @@ class Diagnostics:
         return DiagnosticSettings.model_validate(self.k.config.get("diagnostics")["content"])
 
     def note_layout(self, activity, messages, *, system_parts=None):
-        if not self.settings().enabled:
+        full_layout = self.settings().enabled
+        if not full_layout and activity["kind"] not in ("chat", "idle", "plan_step"):
             return
         entries = []
         maintenance = activity["kind"] == self.k.consolidation.kind
         for index, message in enumerate(messages):
+            if not full_layout and not (
+                message.role == "user"
+                and (
+                    activity["kind"] == "chat"
+                    and message.content.startswith(chat_media.RECORDS)
+                    or activity["kind"] == "idle"
+                    and message.content.startswith((IDLE_HEADER, QUESTIONS))
+                    or activity["kind"] == "plan_step"
+                    and message.content.startswith(READING_LIST_HEADER)
+                )
+            ):
+                continue
             kind = (
                 "maintenance"
                 if maintenance
@@ -109,24 +144,32 @@ class Diagnostics:
             )
 
     def note_message(self, activity_id, index, message, kind):
-        if not self.settings().enabled:
+        with self.db.transaction() as tx:
+            self.note_message_in(tx, activity_id, index, message, kind)
+
+    def note_message_in(self, tx, activity_id, index, message, kind):
+        if kind != "conversation" and not self.settings().enabled:
             return
         if kind not in PARTS:
             raise ValueError("未知的上下文分段类型")
-        with self.db.transaction() as tx:
-            row = tx.execute(
-                "SELECT layout FROM activity_prompt_layout WHERE activity_id=?", (activity_id,)
-            ).fetchone()
-            entries = json.loads(row[0]) if row else []
-            entries = [item for item in entries if item["index"] != index]
-            entries.append(
-                {"index": index, "kind": kind, "sha256": digest(visible_message(message))}
-            )
-            tx.execute(
-                "INSERT INTO activity_prompt_layout VALUES(?,?,?) ON CONFLICT(activity_id) "
-                "DO UPDATE SET layout=excluded.layout,updated_at=excluded.updated_at",
-                (activity_id, encode(entries), timestamp(self.clock.now())),
-            )
+        row = tx.execute(
+            "SELECT layout FROM activity_prompt_layout WHERE activity_id=?", (activity_id,)
+        ).fetchone()
+        entries = json.loads(row[0]) if row else []
+        old = next((item for item in entries if item["index"] == index), {})
+        entries = [item for item in entries if item["index"] != index]
+        entry = {"index": index, "kind": kind, "sha256": digest(visible_message(message))}
+        if kind == "system" and old.get("spans"):
+            spans = old["spans"]
+            if spans[-1]["kind"] == "capabilities":
+                spans[-1]["end"] = len(message.content)
+                entry["spans"] = spans
+        entries.append(entry)
+        tx.execute(
+            "INSERT INTO activity_prompt_layout VALUES(?,?,?) ON CONFLICT(activity_id) "
+            "DO UPDATE SET layout=excluded.layout,updated_at=excluded.updated_at",
+            (activity_id, encode(entries), timestamp(self.clock.now())),
+        )
 
     def _remove_in(self, tx, call_id, status, reason):
         tx.execute(
@@ -185,6 +228,7 @@ class Diagnostics:
     def _provenance_in(self, tx, activity_id, request):
         memories = []
         roots = {}
+        material_refs = set()
         for row in tx.execute(
             "SELECT s.memory_id,s.revision,m.kind,m.confidence,m.use_scope,m.disclosure_scope,"
             "m.valid_until FROM memory_selections s JOIN memories m ON m.id=s.memory_id WHERE "
@@ -197,7 +241,7 @@ class Diagnostics:
             item["source_roles"] = {}
             memories.append(item)
             for source in tx.execute(
-                "SELECT s.id,s.kind,s.independent,s.use_scope,s.disclosure_scope,e.role "
+                "SELECT s.id,s.kind,s.actor_id,s.independent,s.use_scope,s.disclosure_scope,e.role "
                 "FROM memory_evidence e JOIN memory_sources s ON s.id=e.source_id WHERE "
                 "e.memory_id=?",
                 (row["memory_id"],),
@@ -205,14 +249,20 @@ class Diagnostics:
                 details = dict(source)
                 item["source_roles"][source["id"]] = details.pop("role")
                 roots[source["id"]] = details
+                if source["independent"] and source["role"] != "scope":
+                    material_refs.add(source["id"])
         for source in tx.execute(
-            "SELECT s.id,s.kind,s.independent,s.use_scope,s.disclosure_scope "
+            "SELECT s.id,s.kind,s.actor_id,s.independent,s.use_scope,s.disclosure_scope "
             "FROM activity_sources a JOIN memory_sources s ON s.id=a.source_id WHERE "
             "a.activity_id=?",
             (activity_id,),
         ):
             roots[source["id"]] = dict(source)
+            if source["independent"]:
+                material_refs.add(source["id"])
+        independent = {self.k.memory.independent_key(roots[ref]) for ref in material_refs}
         for source in roots.values():
+            del source["actor_id"]
             source["use_scope"] = json.loads(source["use_scope"])
             source["disclosure_scope"] = json.loads(source["disclosure_scope"])
         activities = [
@@ -223,23 +273,38 @@ class Diagnostics:
                 (activity_id,),
             )
         ]
-        images = []
-        for asset_id in sorted(
-            {image.asset_id for message in request.messages for image in message.images}
-        ):
-            row = tx.execute(
-                "SELECT id,name,mime,size,sha256 FROM assets WHERE id=?", (asset_id,)
-            ).fetchone()
-            images.append(dict(row) if row else {"id": asset_id, "metadata_available": False})
+
+        def assets(inputs):
+            items = []
+            for asset_id in sorted({item.asset_id for item in inputs}):
+                row = tx.execute(
+                    "SELECT id,name,mime,size,sha256 FROM assets WHERE id=?", (asset_id,)
+                ).fetchone()
+                items.append(dict(row) if row else {"id": asset_id, "metadata_available": False})
+            return items
+
         return {
             "memories": memories,
+            "historical_memories": self._historical_memories(tx, activity_id),
             "sources": list(roots.values()),
             "activities": activities,
-            "images": images,
+            "images": assets(image for message in request.messages for image in message.images),
+            "audio": assets(clip for message in request.messages for clip in message.audio),
             "source_count": len(roots),
-            "independent_source_count": sum(bool(s["independent"]) for s in roots.values()),
-            "scope_source_count": sum(not s["independent"] for s in roots.values()),
+            "independent_source_count": len(independent),
+            "scope_source_count": len(roots.keys() - material_refs),
         }
+
+    @staticmethod
+    def _historical_memories(tx, activity_id):
+        return [
+            dict(row)
+            for row in tx.execute(
+                "SELECT memory_id,revision FROM memory_selection_history WHERE activity_id=? "
+                "ORDER BY memory_id,revision",
+                (activity_id,),
+            )
+        ]
 
     def capture_in(self, tx, call_id, activity_id, request):
         # 与实际尝试落库使用同一事务，再核对一次来源，避免记录和发送已撤销的输入。
@@ -255,6 +320,10 @@ class Diagnostics:
         layout = {r["index"]: r for r in json.loads(layout[0])} if layout else {}
         messages = [visible_message(m) for m in request.messages]
         sections = []
+        recall = None
+        records = None
+        idle_context = question_message = None
+        pending_files = []
         for index, (message, raw) in enumerate(zip(request.messages, messages, strict=True)):
             annotation = layout.get(index)
             matched = annotation and annotation["sha256"] == digest(raw)
@@ -278,9 +347,25 @@ class Diagnostics:
                 "utf8_bytes": len(message.content.encode()),
                 "message_bytes": len(encode(raw).encode()),
                 "images": len(message.images),
+                "audio": len(message.audio),
                 "tool_calls": len(message.tool_calls),
                 "reasoning_omitted": bool(message.reasoning_content),
             }
+            if matched and kind == "memory_recall":
+                recall = json.loads(message.content.removeprefix(RECALL_HEADER))
+            if matched and message.role == "user" and kind == "idle_opportunity":
+                idle_context = json.loads(message.content.removeprefix(IDLE_HEADER))
+                pending_files = idle_context.get("read_later", [])
+            if matched and message.role == "user" and kind == "reading_list":
+                pending_files = json.loads(message.content.removeprefix(READING_LIST_HEADER))
+            if matched and message.role == "user" and kind == "questions":
+                question_message = message.content
+            if (
+                matched
+                and kind == "conversation"
+                and message.content.startswith(chat_media.RECORDS)
+            ):
+                records = json.loads(message.content[len(chat_media.RECORDS) :])
             if matched and annotation.get("spans"):
                 section["spans"] = annotation["spans"]
                 section["span_unit"] = "unicode_codepoints"
@@ -290,6 +375,7 @@ class Diagnostics:
             "messages": len(messages),
             "tools": len(tools),
             "images": sum(len(m.images) for m in request.messages),
+            "audio": sum(len(m.audio) for m in request.messages),
             "text_characters": sum(len(m.content) for m in request.messages),
             "text_utf8_bytes": sum(len(m.content.encode()) for m in request.messages),
             "tool_schema_bytes": len(encode(tools).encode()),
@@ -310,8 +396,27 @@ class Diagnostics:
                 "reasoning_content": metrics["reasoning_omitted"],
                 "other_parameter_values": metrics["parameters_omitted"],
                 "image_bytes": bool(metrics["images"]),
+                "audio_bytes": bool(metrics["audio"]),
             },
         }
+        if recall is not None:
+            metrics["memory_recall"] = recall
+        if idle_context is not None:
+            questions = (
+                json.loads(question_message.removeprefix(QUESTIONS)) if question_message else None
+            )
+            self.k.idle_opportunities.capture_in(tx, call_id, activity_id, idle_context, questions)
+        if pending_files:
+            self.k.reading_list.capture_in(tx, call_id, activity_id, pending_files)
+        if records is not None:
+            activity = tx.execute(
+                "SELECT trigger_event_ids FROM activities WHERE id=? AND kind='chat'",
+                (activity_id,),
+            ).fetchone()
+            if activity:
+                metrics["assigned_media"] = chat_media.assigned_inputs(
+                    records, request.messages, json.loads(activity[0])
+                )
         provenance = self._provenance_in(tx, activity_id, request) if settings.enabled else None
         if provenance:
             metrics.update(
@@ -416,6 +521,30 @@ class Diagnostics:
                 "SELECT * FROM model_input_snapshots WHERE call_id=?", (call_id,)
             ).fetchone()
             result = dict(call)
+            started = tx.execute(
+                "SELECT json_extract(data,'$.stream'),json_extract(data,'$.plugin_offer'),"
+                "json_extract(data,'$.activity_config'),json_extract(data,'$.parent_tool_call_id') "
+                "FROM audit WHERE entity_id=? "
+                "AND event_type='model.started'",
+                (call_id,),
+            ).fetchone()
+            result["stream"] = bool(started and started[0])
+            result["activity_config"] = json.loads(started[2]) if started and started[2] else None
+            parent = (
+                tx.execute(
+                    "SELECT id,tool FROM tool_calls WHERE id=? AND activity_id=?",
+                    (started[3], call["activity_id"]),
+                ).fetchone()
+                if started and started[3]
+                else None
+            )
+            result["parent_tool"] = dict(parent) if parent else None
+            offer = json.loads(started[1]) if started and started[1] else None
+            result["plugins"] = (
+                {p["id"]: p for key in ("bindings", "methods") for p in offer.get(key, {}).values()}
+                if offer
+                else None
+            )
             result["context_invalidated"] = bool(
                 tx.execute(
                     "SELECT 1 FROM context_invalidations WHERE activity_id=?",
@@ -499,6 +628,9 @@ class Diagnostics:
                 "redacted" if not valid else "partial" if omitted else "available"
             )
             result["omitted_fields"] = omitted
+            result["plugin_binding"] = (
+                json.loads(row["plugin_binding"]) if row["plugin_binding"] else None
+            )
             result["source_ref"] = (
                 "tool:" + tool_id
                 if valid and row["evidence_kind"] != "none" and row["status"] == "succeeded"
@@ -585,12 +717,15 @@ class Diagnostics:
             block = tx.execute(
                 "SELECT * FROM root_budget_blocks WHERE activity_id=?", (activity_id,)
             ).fetchone()
-            reviewed = tx.execute(
-                "SELECT data FROM audit WHERE event_type='inbox.reviewed' "
-                "AND json_extract(data,'$.activity_id')=? ORDER BY seq DESC LIMIT 1",
-                (activity_id,),
-            ).fetchone()
-            review = json.loads(reviewed[0]) if reviewed else None
+            reviews = [
+                json.loads(row[0])
+                for row in tx.execute(
+                    "SELECT data FROM audit WHERE event_type='inbox.reviewed' "
+                    "AND json_extract(data,'$.activity_id')=? ORDER BY seq",
+                    (activity_id,),
+                )
+            ]
+            review = reviews[-1] if reviews else None
             plan = self.k.plans.get(activity_id) if activity["kind"] == "long_term_goal" else None
             children = [
                 dict(r)
@@ -610,7 +745,7 @@ class Diagnostics:
                 context = {
                     "status": "changed",
                     "owner_id": exc.owner_id,
-                    "reason": "引用的近况或问题版本已变化",
+                    "reason": str(exc),
                 }
             except ContextInvalidated:
                 context = {"status": "invalidated", "reason": "引用资料已失效或超出允许范围"}
@@ -620,18 +755,33 @@ class Diagnostics:
                 code, reason = "unknown_result", "存在结果未知的工作，需先核对原调用，不能盲目重放"
             elif pending:
                 code, reason = "in_flight", "正在等待已开始的工作返回"
-            elif context["status"] != "valid":
-                code, reason = "context_review", context["reason"]
+            elif context["status"] == "invalidated":
+                code, reason = "context_invalidated", context["reason"]
+            elif block and stopped == block["reason"] and activity["status"] == "paused":
+                code, reason = "budget_blocked", stopped
+            elif agent.get("refresh_pending"):
+                code, reason = "refresh_pending", "刷新检查点已保存，等待重建本轮资料"
+            elif context["status"] == "changed" and activity["status"] not in (
+                "completed",
+                "cancelled",
+                "failed",
+            ):
+                code, reason = "refresh_required", context["reason"]
             elif activity["status"] in ("cancelled", "failed"):
                 code, reason = activity["status"], "此活动已经结束"
             elif any(d["status"] in ("pending", "sending", "unknown") for d in deliveries):
                 code, reason = "delivery_pending", "本轮已有投递记录，实际送达仍以回执为准"
+            elif stopped and activity["status"] == "completed" and not agent.get("result"):
+                code, reason = "reply_withdrawn", stopped
             elif activity["status"] == "completed":
                 code, reason = "completed", "本轮已完成"
                 if decision and decision["kind"] == "chat":
                     data = json.loads(decision["payload"])
-                    code = data.get("decision", "completed")
-                    reason = data.get("reason") or reason
+                    if data.get("overrides"):
+                        code, reason = "reviewed", "已逐项保存本批留言的决定和理由"
+                    else:
+                        code = data.get("decision", "completed")
+                        reason = data.get("reason") or reason
                 elif review:
                     code = review.get("decision", "completed")
                     reason = review.get("reason") or reason
@@ -650,6 +800,7 @@ class Diagnostics:
             else:
                 code, reason = activity["status"], "记录中没有额外的停止原因"
             refs = {
+                "historical_memories": self._historical_memories(tx, activity_id),
                 "memories": [
                     dict(r)
                     for r in tx.execute(
@@ -687,6 +838,7 @@ class Diagnostics:
                 activity["goal"] = "活动依据已失效"
                 stopped = None
                 review = None
+                reviews = []
                 decision = None
                 for item in work:
                     item["detail"] = ""
@@ -720,12 +872,14 @@ class Diagnostics:
             "timeline": list(reversed(timeline)),
             "checkpoint_summary": {
                 "decision": agent.get("decision"),
+                "tool_compaction": agent.get("tool_compaction"),
                 "context_refreshes": agent.get("context_refreshes", 0),
                 "has_pending_result": agent.get("pending") is not None,
                 "refresh_pending": agent.get("refresh_pending", False),
             },
             "lifecycle": {"phase": state["phase"], "paused": state["paused"]},
             "inbox_review": review,
+            "inbox_reviews": reviews,
             "children": children,
             "is_plan_container": plan is not None,
         }

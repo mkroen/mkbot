@@ -8,6 +8,8 @@ from typing import TYPE_CHECKING
 
 from pydantic import ValidationError
 
+from mkbot.assets.model_media import IMAGE_FORMAT
+from mkbot.assets.reading import PASSAGE_FORMAT
 from mkbot.domain.errors import AdmissionDenied, Conflict, ContextInvalidated, NotFound
 from mkbot.domain.models import ActivityRequest
 from mkbot.memory.consolidation_contracts import (
@@ -76,28 +78,93 @@ class MemoryConsolidation:
                 }
         elif source_ref.startswith("tool:"):
             rows = self.db.rows(
-                "SELECT t.*,a.conversation_id,a.goal FROM tool_calls t JOIN activities a "
-                "ON a.id=t.activity_id WHERE t.id=? AND t.status='succeeded' "
+                "SELECT t.*,a.conversation_id,a.goal,w.status AS work_status,"
+                "(SELECT title FROM chat_conversations WHERE id=a.conversation_id) "
+                "AS audience_title FROM tool_calls t LEFT JOIN work w ON w.id=t.work_id "
+                "JOIN activities a ON a.id=t.activity_id WHERE t.id=? AND t.status='succeeded' "
                 "AND t.evidence_kind!='none'",
                 (source_ref[5:],),
             )
             if rows:
                 row = rows[0]
-                if self.db.rows(
+                if row["work_status"] != "succeeded" or self.db.rows(
                     "SELECT 1 FROM context_invalidations WHERE activity_id=?", (row["activity_id"],)
                 ):
                     return {"source_ref": source_ref, "redacted": True}
+                result = json.loads(row["result"])
+                passage = {}
+                if row["tool"] in ("reader__read", "reader__cite") and result["data"].get(
+                    "format"
+                ) in (PASSAGE_FORMAT, IMAGE_FORMAT):
+                    with self.db.read() as tx:
+                        try:
+                            self.k.memory._assert_context(
+                                tx,
+                                row["activity_id"],
+                                activity_versions=False,
+                                allow_stale_memories=True,
+                            )
+                        except (ContextInvalidated, NotFound):
+                            return {"source_ref": source_ref, "redacted": True}
+                    passage = self.k.reading.original(
+                        result["data"], row["conversation_id"] or "@self"
+                    )
+                    if passage.get("redacted"):
+                        return {"source_ref": source_ref, "redacted": True}
                 return {
                     "source_ref": source_ref,
                     "kind": "tool_observation",
                     "subject_id": "self",
                     "audience": row["conversation_id"] or "@self",
+                    "audience_title": row["audience_title"],
                     "occurred_at": row["finished_at"],
                     "tool": row["tool"],
-                    "result": json.loads(row["result"]),
+                    "result": result,
                     "activity_id": row["activity_id"],
-                }
-        elif source_ref.startswith(("activity:", "delivery:", "scope:")):
+                } | passage
+        elif source_ref.startswith("delivery:"):
+            with self.db.read() as tx:
+                row = tx.execute(
+                    "SELECT d.* FROM deliveries d JOIN memory_sources s ON s.id='delivery:'||d.id "
+                    "WHERE d.id=? AND d.status='sent'",
+                    (source_ref[9:],),
+                ).fetchone()
+                if row:
+                    if tx.execute(
+                        "SELECT 1 FROM memory_suppression WHERE source_id=?", (source_ref,)
+                    ).fetchone():
+                        return {"source_ref": source_ref, "redacted": True}
+                    try:
+                        if row["activity_id"]:
+                            self.k.memory._assert_context(tx, row["activity_id"])
+                    except ContextInvalidated:
+                        return {"source_ref": source_ref, "redacted": True}
+                    return {
+                        "source_ref": source_ref,
+                        "kind": "delivered_reply",
+                        "independent": False,
+                        "owner_type": "delivery",
+                        "owner_id": row["id"],
+                        "audience": row["conversation_id"],
+                        "scope": [row["conversation_id"]],
+                        "occurred_at": row["sent_at"],
+                        "activity_id": row["activity_id"],
+                        "text": json.loads(row["payload"]).get("text", ""),
+                    }
+        elif source_ref.startswith("web:"):
+            rows = self.db.rows(
+                "SELECT name,url,version,sha256,created_at AS occurred_at,audience "
+                "FROM web_pages WHERE id=? AND body IS NOT NULL",
+                (source_ref,),
+            )
+            if rows:
+                return {
+                    "source_ref": source_ref,
+                    "kind": "web_page",
+                    "independent": False,
+                    "text": rows[0]["name"],
+                } | rows[0]
+        elif source_ref.startswith(("activity:", "scope:")):
             rows = self.db.rows(
                 "SELECT occurred_at,use_scope,conversation_id FROM memory_sources "
                 "WHERE id=? AND kind='context'",
@@ -128,7 +195,7 @@ class MemoryConsolidation:
                     "text": rows[0]["content"],
                     "occurred_at": rows[0]["occurred_at"],
                     "scope": json.loads(rows[0]["use_scope"]),
-                }
+                } | self.k.reading.image_source(source_ref)
         raise NotFound("来源不存在或不再有效")
 
     def discover(self, *, audience: str | None = None, manual: bool = False) -> None:
@@ -435,15 +502,13 @@ class MemoryConsolidation:
             "临时近况用 current_state，注明带时区的 valid_until；不得把暂时状态写成永久偏好。"
             "不要扩大共享范围或给关系加分。仅返回 JSON，不调用工具，不输出聊天回复。"
             "existing_memories 仅用于比较，不是本批新事实的证据。"
-            "与其中同一人物集合的记录同义、矛盾或明确更新时，填写 comparison；"
-            "不同类别含义需分清："
+            "在 comparisons 列出本批新陈述明确涉及的每一条同人物旧记忆，各自给出 "
             "memory_id、revision、relation（equivalent/conflict/update）及具体 reason。"
-            "独立新事实或没有合适记录时 comparison 为 null。不同条件或不同时期未必矛盾；"
-            "不能仅因措辞相似就认定同义。每个候选最多关联一条提供的旧记忆。"
+            "独立新事实的 comparisons 为空数组。条件和时期可以不同，逐条核对实际内容。"
             f"最多 {settings.max_records} 条；临时近况最长 {settings.temporary_max_hours} 小时。"
             '格式：{"memories":[{"kind":"preference","subjects":["来源人物ID"],'
             '"content":"简短准确的记忆","tier":"long","source_refs":["event:..."],'
-            '"importance":0.5,"valid_until":null,"comparison":null}],"reason":"为何保留或跳过"}。'
+            '"importance":0.5,"valid_until":null,"comparisons":[]}],"reason":"为何保留或跳过"}。'
         )
         return [
             Message(role="system", content=prompt),
@@ -453,7 +518,7 @@ class MemoryConsolidation:
                     {
                         "now": timestamp(self.clock.now()),
                         "audience": activity["conversation_id"] or "@self",
-                        "persona": self.k.config.get("persona"),
+                        "persona": self.k.config.for_activity(activity["id"], "persona"),
                         "sources": sources,
                         "existing_memories": comparisons,
                     }
@@ -481,9 +546,9 @@ class MemoryConsolidation:
         if any(item.get("redacted") for item in documents.values()):
             raise ContextInvalidated("整理来源已失效")
         for candidate in result.memories:
-            if candidate.comparison:
+            for comparison in candidate.targets:
                 self.k.memory_review.validate_comparison(
-                    activity["id"], candidate.comparison, candidate.subjects, candidate.kind
+                    activity["id"], comparison, candidate.subjects, candidate.kind
                 )
             if not set(candidate.source_refs) <= set(refs):
                 raise ValueError("候选引用了本批未提供的来源或人物")
@@ -536,22 +601,29 @@ class MemoryConsolidation:
             self.k.lifecycle.check_admission(tx, activity_id)
             self.k.memory._assert_context(tx, activity_id)
             self.k.scheduler.assert_context(activity_id)
-            seen = {}
+            proposals = {}
             scope_only = self.k.memory_review.scope_only_ids(tx, activity_id)
             for candidate in result.memories:
-                proposal = MemoryProposal(**candidate.model_dump(exclude={"comparison"}))
-                signature = encode(
-                    proposal.model_dump(mode="json", exclude={"source_refs", "importance"})
+                proposal = MemoryProposal(
+                    **candidate.model_dump(exclude={"comparison", "comparisons"})
                 )
-                if signature in seen:
-                    if seen[signature] != candidate.comparison:
-                        raise ValueError("同一候选给出了不一致的比较结果")
-                    duplicates += 1
+                signature = encode(proposal.model_dump(mode="json"))
+                comparisons = {t.memory_id: t for t in candidate.targets}
+                if signature not in proposals:
+                    proposals[signature] = (proposal, comparisons)
                     continue
-                seen[signature] = candidate.comparison
+                previous = proposals[signature][1]
+                if bool(previous) != bool(comparisons) or any(
+                    previous[key] != row for key, row in comparisons.items() if key in previous
+                ):
+                    raise ValueError("同一候选给出了不一致的比较结果")
+                previous.update(comparisons)
+                duplicates += 1
+            for proposal, comparisons in proposals.values():
+                targets = list(comparisons.values())
                 key = (
                     None
-                    if candidate.comparison
+                    if targets
                     else self._duplicate(tx, proposal, activity["conversation_id"] or "@self")
                 )
                 is_new = key is None
@@ -560,20 +632,23 @@ class MemoryConsolidation:
                         tx,
                         proposal,
                         activity_id=activity_id,
-                        pending=bool(candidate.comparison),
-                        scope_only_ids=scope_only,
+                        pending=bool(targets),
+                        scope_only_ids=scope_only
+                        | self.k.memory._descendants(
+                            tx, [target.memory_id for target in targets], include_scope=False
+                        ),
                     )
-                    if candidate.comparison:
+                    if targets:
                         review = self.k.memory_review.open_in(
                             tx,
                             key,
-                            candidate.comparison,
+                            targets,
                             activity_id=activity_id,
                             auto_deduplicate=self.job_settings(activity_id).auto_deduplicate,
                         )
                         reviews.append(review["id"])
                         if review["status"] == "deduplicated":
-                            key, is_new = candidate.comparison.memory_id, False
+                            key, is_new = targets[0].memory_id, False
                             duplicates += 1
                         else:
                             pending_reviews += 1
@@ -681,7 +756,7 @@ class MemoryConsolidation:
                 (now,),
             )
 
-    def retry(self, activity_id: str) -> dict:
+    def retry(self, activity_id: str, *, models_revision: int | None = None) -> dict:
         self.reconcile()
         row = self.detail(activity_id)
         if row["status"] in ("completed", "cancelled", "invalidated"):
@@ -735,6 +810,8 @@ class MemoryConsolidation:
                 (timestamp(self.clock.now()), activity_id),
             )
             self.k.scheduler.resume_in(tx, activity_id)
+            if models_revision is not None:
+                self.k.config.adopt_routes_in(tx, activity_id, models_revision)
             audit(
                 tx,
                 "memory.consolidation_resumed",
@@ -762,7 +839,9 @@ class MemoryConsolidation:
             (activity_id,),
         )
         item["reviews"] = self.db.rows(
-            "SELECT id,relation,status FROM memory_reviews WHERE activity_id=? ORDER BY rowid",
+            "SELECT id,relation,status FROM memory_reviews WHERE activity_id=? AND id NOT IN "
+            "(SELECT member_id FROM memory_review_members WHERE member_id!=review_id) "
+            "ORDER BY rowid",
             (activity_id,),
         )
         return item

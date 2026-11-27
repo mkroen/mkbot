@@ -34,6 +34,22 @@ def event(
     )["id"]
 
 
+def test_operator_can_distinguish_expiry_from_forgetting(kernel, clock):
+    source = event(kernel, clock)
+    item = remember(
+        kernel, source, kind="current_state", valid_until=clock.now() + timedelta(minutes=2)
+    )
+    assert [r["id"] for r in kernel.memory.list(status="current")] == [item["id"]]
+    clock.advance(seconds=120)
+    assert not kernel.memory.list(status="current")
+    assert kernel.memory.list(status="expired")[0]["validity"] == "expired"
+    assert not kernel.memory.list(status="forgotten")
+    kernel.memory.forget(item["id"], item["revision"])
+    assert not kernel.memory.list(status="expired")
+    forgotten = kernel.memory.list(status="forgotten")[0]
+    assert not forgotten["content"] and forgotten["validity"] == "forgotten"
+
+
 def remember(kernel, source, *, text="喜欢安静", subjects=None, **kwargs):
     return kernel.memory.propose(
         MemoryProposal(

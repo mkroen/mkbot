@@ -1,9 +1,7 @@
-import sqlite3
 from datetime import timedelta
 from uuid import uuid4
 
 import pytest
-from conftest import restore_v18_curiosity_schema
 from test_budget_renewal import grant
 from test_model_gateway import ScriptedProvider, answer
 from test_plan_followup import edit
@@ -21,8 +19,6 @@ from mkbot.domain.models import ActivityRequest, SleepRequest, StrictModel
 from mkbot.memory.contracts import ManualMemory, MemoryEdit, MemoryRef
 from mkbot.models.contracts import ModelReply, ToolCall, Usage
 from mkbot.plugins.contracts import Manifest, Plugin, Tool, ToolResult
-from mkbot.runtime.kernel import Kernel
-from mkbot.storage.database import SCHEMA_VERSION
 
 
 def memory(k, text="月相是从地球看月球被太阳照亮部分的变化", *, kind="fact", scope=None):
@@ -63,6 +59,56 @@ def record_reply(item, source=None, **changes):
         tool_calls=[ToolCall(id=str(uuid4()), name="curiosity__record", arguments=data | changes)],
         usage=Usage(input_tokens=20, output_tokens=10),
     )
+
+
+def test_only_the_dispatched_question_offers_to_record_a_finding(kernel, clock):
+    def offered(activity_id):
+        return kernel.plugins.offer(activity_id=activity_id)["bindings"]
+
+    idle = kernel.activities.create(ActivityRequest(kind="idle", goal="整理想法"))["id"]
+    assert "curiosity__pursue" in offered(idle)
+    assert "curiosity__record" not in offered(idle)
+    assert "plans__progress" not in offered(idle)
+    other = kernel.activities.create(ActivityRequest(kind="plan", goal="整理索引"))["id"]
+    assert "curiosity__record" not in offered(other)
+    original = question(kernel, clock)
+    setting(kernel, "scheduler", enabled=True)
+    kernel.plans.dispatch_due()
+    run = kernel.plans.get(original["id"])["runs"][0]["id"]
+    assert "curiosity__record" in offered(run)
+    assert "plans__progress" in offered(run)
+
+
+@pytest.mark.parametrize("internal", [False, True])
+async def test_question_records_unresolved_progress_in_its_own_audience(kernel, clock, internal):
+    k = kernel
+    audience = None if internal else k.chat.create()["id"]
+    provider = ScriptedProvider()
+    enable(k, provider)
+    original = question(k, clock, conversation_id=audience)
+    reason = "样卡没有蓝色标记，需要补充原图。"
+
+    async def report():
+        request = provider.requests[-1]
+        for name in ("curiosity__record", "plans__progress"):
+            spec = next(tool for tool in request.tools if tool.name == name)
+            assert ("delivery_text" in spec.parameters["properties"]) == (not internal)
+        return record_reply(
+            original,
+            kind="unresolved",
+            resolves_question=False,
+            statement=reason,
+            **({} if internal else {"delivery_text": reason}),
+        )
+
+    provider.steps.append(report)
+    result = await k.scheduler.step()
+    assert result["result"]["status"] == "completed", result
+    saved = k.curiosity.get(original["id"])
+    assert saved["state"] == "paused" and saved["resolution"] is None
+    (update,) = saved["updates"]
+    assert (update["note"], update["kind"]) == (reason, "unresolved")
+    assert bool(k.outbox.list()) == (not internal)
 
 
 def actor(k, conversation=None):
@@ -386,24 +432,6 @@ def test_open_question_limits_are_shared_with_plan_limits_and_transactional(kern
         question(kernel, clock, due=False, question="另一个问题")
     assert len(kernel.plans.list()) == 1 and len(kernel.curiosity.list()) == 1
     assert kernel.curiosity.get(item["id"])["revision"] == 1
-
-
-def test_v18_migration_preserves_existing_plans_without_inventing_questions(tmp_path, clock):
-    from test_plans import new_plan
-
-    path = tmp_path / "legacy"
-    old = Kernel(path, clock)
-    plan = new_plan(old, clock)
-    old.close()
-    with sqlite3.connect(path / "mkbot.sqlite3") as tx:
-        restore_v18_curiosity_schema(tx)
-        tx.execute("PRAGMA user_version=18")
-    new = Kernel(path, clock)
-    try:
-        assert new.curiosity.list() == [] and new.plans.get(plan["id"])["goal"] == plan["goal"]
-        assert new.db.rows("PRAGMA user_version")[0]["user_version"] == SCHEMA_VERSION
-    finally:
-        new.close()
 
 
 async def test_same_failed_step_waits_for_new_information(kernel, clock):

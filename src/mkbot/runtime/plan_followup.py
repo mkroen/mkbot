@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import json
 
+from mkbot.assets.reading import receipt_location
 from mkbot.domain.errors import Conflict, ContextInvalidated, NotFound
+from mkbot.runtime import plan_observations, plan_reading
 from mkbot.runtime.clock import timestamp
 from mkbot.runtime.lifecycle import audit
 
@@ -160,6 +162,14 @@ class PlanFollowup:
     def blockers_in(self, tx, plan_id):
         item = tx.execute("SELECT * FROM activity_plans WHERE activity_id=?", (plan_id,)).fetchone()
         reasons = [d["blocker"] for d in self.dependencies_in(tx, plan_id) if d["blocker"]]
+        if tx.execute(
+            """SELECT 1 FROM personal_schedules s JOIN activities a ON a.id=s.plan_id
+               JOIN tool_calls t ON t.id=s.tool_id JOIN work w ON w.id=t.work_id
+               WHERE s.plan_id=? AND s.planned_version=a.version
+               AND (t.status!='succeeded' OR w.status!='succeeded')""",
+            (plan_id,),
+        ).fetchone():
+            reasons.append("个人排期的工具回执待核对")
         question_blocker = self.k.curiosity.blocker_in(tx, plan_id)
         if question_blocker:
             reasons.append(question_blocker)
@@ -221,15 +231,19 @@ class PlanFollowup:
                 (item["version"], plan_id, item["id"]),
             )
 
-    def evidence_in(self, tx, plan_id, source_id):
+    def evidence_in(self, tx, plan_id, source_id, *, run_id=None):
         if not source_id.startswith("tool:"):
             raise Conflict("完成依据必须是成功工具观察或产物回执，计划文字不能作为完成证据")
         row = tx.execute(
             "SELECT t.*,r.plan_id FROM tool_calls t JOIN plan_runs r ON "
-            "r.activity_id=t.activity_id "
+            "r.activity_id=t.activity_id JOIN work w ON w.id=t.work_id AND w.status='succeeded' "
             "WHERE t.id=?",
             (source_id[5:],),
         ).fetchone()
+        if not row:
+            received = plan_observations.evidence_in(self.k, tx, plan_id, source_id, run_id)
+            if received:
+                return received
         if not row or row["status"] != "succeeded" or row["evidence_kind"] == "none":
             raise Conflict("完成依据没有已确认的成功工具回执")
         if row["plan_id"] != plan_id:
@@ -249,8 +263,10 @@ class PlanFollowup:
 
     def record_evidence_in(self, tx, plan_id, activity_id, references):
         for source_id in dict.fromkeys(references):
-            row = self.evidence_in(tx, plan_id, source_id)
-            self.k.memory.inherit_context_in(tx, row["activity_id"], activity_id)
+            row = self.evidence_in(tx, plan_id, source_id, run_id=activity_id)
+            # 空闲时交来的观察已经在选定计划和分派执行时继承了使用范围。
+            if row["plan_id"] is not None:
+                self.k.memory.inherit_context_in(tx, row["activity_id"], activity_id)
             self.k.memory.select_sources_in(tx, activity_id, [source_id])
             version = tx.execute(
                 "SELECT terms_revision FROM activity_plans WHERE activity_id=?", (plan_id,)
@@ -277,6 +293,7 @@ class PlanFollowup:
                         "source_valid": True,
                         "tool": tool["tool"],
                         "kind": tool["evidence_kind"],
+                        **receipt_location(tool["tool"], tool["result"]),
                         "reason": ""
                         if row["terms_revision"] == version
                         else "属于旧版约定，原结果保留",
@@ -285,6 +302,80 @@ class PlanFollowup:
             except (Conflict, ContextInvalidated, NotFound):
                 result.append(dict(row) | {"valid": False})
         return result
+
+    def history(self, plan_id):
+        """按当轮已应用的决定查引用。同一份旧回执可能在多轮被再次引用。"""
+        with self.k.db.read() as tx:
+            if not tx.execute(
+                "SELECT 1 FROM activity_plans WHERE activity_id=?", (plan_id,)
+            ).fetchone():
+                raise NotFound("目标不存在")
+            evidence = {e["source_id"]: e for e in self.evidence_summary_in(tx, plan_id)}
+            cited = set()
+            runs = []
+            for row in tx.execute(
+                """SELECT a.id,a.status,a.created_at,j.status AS scheduler_status,j.reason,
+                          (SELECT json_extract(data,'$.source_id') FROM audit
+                           WHERE entity_id=a.id AND event_type='plan.reading_stopped'
+                           ORDER BY seq DESC LIMIT 1) AS stopped_source,
+                          EXISTS(SELECT 1 FROM context_invalidations x
+                              WHERE x.activity_id IN (a.id,r.plan_id)) AS cleared,
+                          d.payload,h.occurred_at AS decided_at,
+                          json_extract(h.data,'$.status') AS plan_status
+                   FROM plan_runs r JOIN activities a ON a.id=r.activity_id
+                   LEFT JOIN scheduler_jobs j ON j.activity_id=a.id
+                   LEFT JOIN activity_decisions d ON d.activity_id=a.id AND d.kind='plan'
+                       AND d.status='applied' AND r.applied=1 AND a.status='completed'
+                   LEFT JOIN audit h ON h.entity_id=r.plan_id AND h.event_type='plan.progressed'
+                       AND json_extract(h.data,'$.activity_id')=a.id
+                   WHERE r.plan_id=? ORDER BY a.rowid DESC""",
+                (plan_id,),
+            ):
+                run = dict(row)
+                payload = run.pop("payload")
+                stopped_source = run.pop("stopped_source")
+                if run.pop("cleared"):
+                    run["redacted"] = True
+                    run["reason"] = None
+                elif payload and run["decided_at"]:
+                    try:
+                        self.k.memory._assert_context(tx, run["id"], activity_versions=False)
+                    except (ContextInvalidated, NotFound):
+                        run["redacted"] = True
+                        run["reason"] = None
+                    else:
+                        decision = json.loads(payload)
+                        refs = [
+                            ref
+                            for ref in dict.fromkeys(decision.get("evidence_refs", ()))
+                            if ref in evidence
+                        ]
+                        run["outcome"] = {
+                            key: decision.get(key, "")
+                            for key in ("decision", "result", "progress", "next_step")
+                        }
+                        run["outcome"]["evidence"] = [evidence[ref] for ref in refs]
+                        cited.update(refs)
+                if not run.get("redacted"):
+                    held = None
+                    if (
+                        run["scheduler_status"] == "held"
+                        and run["reason"] == plan_reading.REPEAT_REASON
+                    ):
+                        held = plan_reading.held_checkpoint_in(tx, run["id"])
+                    if held or stopped_source:
+                        ref = held["source_id"] if held else stopped_source
+                        stop = plan_reading.report_in(self.k, tx, run["id"], ref)
+                        if stop:
+                            stop["active"] = bool(held)
+                            if held:
+                                stop["remaining_tools"] = held["remaining"]
+                            run["reading_stop"] = stop
+                runs.append(run)
+            return {
+                "runs": runs,
+                "other_evidence": [e for ref, e in evidence.items() if ref not in cited],
+            }
 
     def details_in(self, tx, plan_id):
         item = tx.execute("SELECT * FROM activity_plans WHERE activity_id=?", (plan_id,)).fetchone()

@@ -27,18 +27,38 @@ def enable(kernel, provider, **changes):
     setting(kernel, "scheduler", enabled=True, autonomous_enabled=False, **changes)
 
 
-def receive(kernel, text="你好", conversation="private:alice", **kwargs):
+def receive(kernel, text="你好", conversation="private:alice", *, sender="alice", **kwargs):
     return kernel.inbox.receive(
         InboundEvent(
             source="test",
             external_id=str(uuid4()),
             conversation_id=conversation,
-            sender_id="alice",
+            sender_id=sender,
             text=text,
             occurred_at=kernel.clock.now(),
             **kwargs,
         )
     )["id"]
+
+
+async def test_group_chatter_can_wait_until_the_current_plan_finishes(kernel, clock):
+    async def ordinary():
+        receive(kernel, "大家下午好", "group:g", conversation_kind="group")
+        return ModelReply(tool_calls=[note_call("继续草稿")])
+
+    provider = ScriptedProvider(ordinary, answer("草稿完成"), choice())
+    enable(kernel, provider, debounce_seconds=0, ordinary_interrupt_seconds=180)
+    work = kernel.activities.create(ActivityRequest(kind="plan", goal="整理草稿"))
+    result = await kernel.scheduler.step()
+    assert result["activity_id"] == work["id"] and result["result"]["status"] == "completed"
+    candidate = kernel.scheduler._candidates()[0]
+    assert candidate["first_addressed"] is None
+    interrupt_at = clock.now() + timedelta(seconds=180)
+    assert candidate["interrupt_at"] == interrupt_at.isoformat(timespec="microseconds")
+    assert kernel.inbox.list()[0]["status"] == "pending"
+    clock.advance(seconds=2)
+    await kernel.scheduler.step()
+    assert kernel.inbox.list()[0]["decision"] == "no_reply"
 
 
 def choice(decision="no_reply", **kwargs):
@@ -52,6 +72,18 @@ def choice(decision="no_reply", **kwargs):
         ],
         usage=Usage(input_tokens=10, output_tokens=5),
     )
+
+
+def test_relationship_shortens_group_interrupt_wait_without_skipping_the_safe_point(kernel, clock):
+    from test_relationships import baseline
+
+    baseline(kernel)
+    receive(kernel, "下午好", "group:known", conversation_kind="group")
+    receive(kernel, "下午好", "group:new", sender="stranger", conversation_kind="group")
+    candidates = {row["conversation_id"]: row for row in kernel.scheduler._candidates()}
+    known, new = candidates["group:known"], candidates["group:new"]
+    assert known["interrupt_reason"] == "关系或承诺缩短等待"
+    assert known["oldest"] < known["interrupt_at"] < new["interrupt_at"]
 
 
 async def test_default_disabled_does_not_start_chat_or_idle(kernel, clock):
@@ -167,8 +199,14 @@ async def test_defer_requires_future_trigger_and_has_bounded_reconsideration(ker
 
 
 async def test_background_yields_after_model_then_resumes_without_repeating(kernel, clock):
+    def handling(event_id):
+        items = kernel.inbox.page("all", "", 0, 25)["items"]
+        return next(row.get("handling", {}) for row in items if row["id"] == event_id)
+
+    incoming = []
+
     async def interrupt():
-        receive(kernel, "打断一下")
+        incoming.extend([receive(kernel, "打断一下"), receive(kernel, "同一会话的补充")])
         return ModelReply(tool_calls=[note_call("先记住这张草稿")])
 
     provider = ScriptedProvider(interrupt, choice(), answer("草稿完成"))
@@ -176,6 +214,12 @@ async def test_background_yields_after_model_then_resumes_without_repeating(kern
     plan = kernel.activities.create(ActivityRequest(kind="plan", goal="画一张画"))
     result = await kernel.scheduler.step()
     assert result["result"]["yielded"] == "new_messages"
+    shift = kernel.scheduler.jobs()[0]["last_attention_shift"]
+    assert shift["reason"] == "定向来信" and shift["conversation_id"] == "private:alice"
+    assert shift["event_id"] == incoming[0]
+    assert handling(incoming[0])["interrupted_activity"] == plan["id"]
+    assert handling(incoming[0])["redispatched_at"] is None
+    assert not handling(incoming[1])
     assert kernel.db.rows("SELECT * FROM tool_calls") == []
     assert kernel.scheduler.next_at() == (clock.now() + timedelta(seconds=2)).isoformat(
         timespec="microseconds"
@@ -184,11 +228,17 @@ async def test_background_yields_after_model_then_resumes_without_repeating(kern
     assert (await kernel.scheduler.step())["status"] == "waiting"
     assert len(provider.requests) == 1
     clock.advance(seconds=1)
-    await kernel.scheduler.step()
+    reviewed = await kernel.scheduler.step()
+    assert handling(incoming[0])["review_activity"] == reviewed["activity_id"]
+    assert handling(incoming[1])["review_activity"] == reviewed["activity_id"]
+    assert handling(incoming[1])["interrupted_activity"] is None
     # 让出前台的等待不耗尽该活动的执行时限，也不重置已累计步骤。
     clock.advance(seconds=3600)
     resumed = await kernel.scheduler.step()
     assert resumed["activity_id"] == plan["id"]
+    assert handling(incoming[0])["redispatched_at"] == clock.now().isoformat(
+        timespec="microseconds"
+    )
     assert resumed["result"]["status"] == "completed"
     assert len(provider.requests) == 3
     assert len(kernel.db.rows("SELECT * FROM tool_calls WHERE tool='notebook__write'")) == 1

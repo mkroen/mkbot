@@ -75,6 +75,45 @@ class PlanContinue(StrictModel):
     expected_version: int = Field(ge=1)
 
 
+class PersonalSchedule(StrictModel):
+    plan_id: str = Field(min_length=1, max_length=100)
+    expected_version: int = Field(ge=1)
+    reason: str = Field(min_length=1, max_length=500, description="这次为什么选它")
+    resume_from: str | None = Field(
+        default=None,
+        pattern=r"^tool:[^\s]+$",
+        max_length=200,
+        description="接回自己暂缓的计划时，填写本轮获得的新观察或产物的 tool: 回执",
+    )
+    next_step: str | None = Field(
+        default=None,
+        min_length=1,
+        max_length=2000,
+        description="自己暂缓的计划缺少下一步或因新依据需要调整时填写",
+    )
+    finish_idle: bool | None = Field(
+        default=None,
+        description="排期后结束本轮并保持清醒。接回暂缓计划时默认结束，若还要做别的事填 false",
+    )
+    compared_plan_id: str | None = Field(
+        default=None,
+        min_length=1,
+        max_length=100,
+        description="确实一起考虑过的另一项个人计划。其原安排继续有效。",
+    )
+    due_at: datetime | None = Field(default=None, description="执行时间。留空则尽早接着做。")
+
+    _utc = field_validator("due_at")(lambda value: utc(value) if value else None)
+
+    @model_validator(mode="after")
+    def valid_choice(self):
+        if not self.reason.strip() or self.plan_id == self.compared_plan_id:
+            raise ValueError("请说明选择理由，比较对象须为另一项计划")
+        if self.next_step is not None and not self.next_step.strip():
+            raise ValueError("请写明要接着做的事")
+        return self
+
+
 class PlanOutcome(StrictModel):
     decision: Literal["continue", "pause", "completed", "cancelled"]
     result: str = Field(min_length=1, max_length=2000)

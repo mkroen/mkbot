@@ -24,6 +24,18 @@ def audit(tx: sqlite3.Connection, event: str, entity: str, data: dict[str, Any],
     )
 
 
+def check_admission_in(tx: sqlite3.Connection, activity_id: str | None = None) -> None:
+    state = tx.execute("SELECT phase,paused FROM characters WHERE id='main'").fetchone()
+    if state["paused"] or state["phase"] == Phase.SLEEPING:
+        raise AdmissionDenied("角色已暂停或正在睡眠")
+    if activity_id:
+        activity = tx.execute("SELECT status FROM activities WHERE id=?", (activity_id,)).fetchone()
+        if not activity or activity["status"] != "running":
+            raise AdmissionDenied("活动未在执行状态")
+    if state["phase"] == Phase.WINDING_DOWN and activity_id is None:
+        raise AdmissionDenied("正在收尾，暂不接取新的工作")
+
+
 class Lifecycle:
     def __init__(self, db: Database, clock: Clock, *, name: str = "mkbot") -> None:
         self.db, self.clock = db, clock
@@ -36,9 +48,18 @@ class Lifecycle:
     def state(self) -> dict[str, Any]:
         result = self.db.rows("SELECT * FROM characters WHERE id='main'")[0]
         result["paused"] = bool(result["paused"])
-        result["sleep_plan"] = json.loads(result["sleep_plan"]) if result["sleep_plan"] else None
+        if result["sleep_plan"]:
+            with self.db.read() as tx:
+                result["sleep_plan"] = self.sleep_details_in(tx, json.loads(result["sleep_plan"]))
         result["work"] = self.db.rows(
-            "SELECT * FROM work WHERE status IN ('running','unknown') ORDER BY started_at"
+            "SELECT w.*,j.state AS remote_state,j.next_poll_at,j.polls AS remote_polls,"
+            "c.state AS cancellation_state,j.deferred_until,"
+            "(j.outcome IS NULL AND j.deferred_until>?) AS remote_deferred "
+            "FROM work w LEFT JOIN tool_calls t "
+            "ON t.work_id=w.id LEFT JOIN remote_jobs j ON j.call_id=t.id "
+            "LEFT JOIN remote_job_controls c ON c.call_id=j.call_id AND c.kind='cancel' "
+            "WHERE w.status IN ('running','unknown') ORDER BY w.started_at",
+            (timestamp(self.clock.now()),),
         )
         result["health"] = (
             "degraded" if any(w["status"] == "unknown" for w in result["work"]) else "healthy"
@@ -46,22 +67,26 @@ class Lifecycle:
         return result
 
     def check_admission(self, tx: sqlite3.Connection, activity_id: str | None = None) -> None:
-        state = tx.execute("SELECT * FROM characters WHERE id='main'").fetchone()
-        if state["paused"] or state["phase"] == Phase.SLEEPING:
-            raise AdmissionDenied("角色已暂停或正在睡眠")
-        if activity_id:
-            activity = tx.execute(
-                "SELECT status FROM activities WHERE id=?", (activity_id,)
-            ).fetchone()
-            if not activity or activity["status"] != "running":
-                raise AdmissionDenied("活动未在执行状态")
-        if state["phase"] == Phase.WINDING_DOWN and activity_id is None:
-            raise AdmissionDenied("正在收尾，暂不接取新的工作")
+        check_admission_in(tx, activity_id)
 
     def request_sleep(self, request: SleepRequest, *, fraction: float | None = None) -> dict:
         with self.db.transaction() as tx:
             self.request_sleep_in(tx, request, fraction=fraction)
         return self.state()
+
+    @staticmethod
+    def sleep_details_in(tx, plan):
+        owner = plan.get("decision_activity_id")
+        if not owner:
+            return plan
+        row = tx.execute(
+            """SELECT json_extract(d.payload,'$.reason') AS reason FROM activity_decisions d
+               WHERE d.activity_id=? AND d.kind='sleep' AND d.status IN ('pending','applied')
+               AND NOT EXISTS (SELECT 1 FROM context_invalidations x
+                               WHERE x.activity_id=d.activity_id)""",
+            (owner,),
+        ).fetchone()
+        return plan | {"reason": row["reason"] if row else "入睡依据已清理"}
 
     def request_sleep_in(
         self,
@@ -73,6 +98,7 @@ class Lifecycle:
         timezone: str = "UTC",
         minimum_seconds: int = 0,
         cycle_key: str | None = None,
+        decision_activity_id: str | None = None,
     ) -> None:
         """作息变更和调用方的终止决定使用同一事务，重启不重复应用旧决定。"""
         now = self.clock.now()
@@ -90,6 +116,9 @@ class Lifecycle:
             "minimum_seconds": minimum_seconds,
             "cycle_key": cycle_key,
         }
+        if decision_activity_id:
+            plan.pop("reason")
+            plan["decision_activity_id"] = decision_activity_id
         state = tx.execute("SELECT * FROM characters WHERE id='main'").fetchone()
         if state["paused"] or state["phase"] != Phase.AWAKE:
             raise Conflict("仅清醒且未暂停时可以提出新的睡眠计划")
@@ -99,17 +128,38 @@ class Lifecycle:
             (Phase.WINDING_DOWN, encode(plan), timestamp(wake_at), timestamp(now)),
         )
         audit(tx, "sleep.requested", "main", plan, timestamp(now))
+        if request.defer_own_orders:
+            self.queue_sleep_deferrals_in(tx)
         self.try_sleep(tx)
+
+    def queue_sleep_deferrals_in(self, tx):
+        """只为本次作息中角色自己的自主订单登记申请，网络操作由作业计时器接管。"""
+        tx.execute(
+            "INSERT INTO remote_job_controls(request_key,call_id,kind,target_at,state,requested_at)"
+            " SELECT lower(hex(randomblob(16))),j.call_id,'defer',c.wake_at,'queued',? "
+            "FROM remote_jobs j JOIN tool_calls t ON t.id=j.call_id "
+            "JOIN activities a ON a.id=t.activity_id JOIN characters c ON c.id='main' "
+            "WHERE c.phase='winding_down' AND json_extract(c.sleep_plan,'$.defer_own_orders')=1 "
+            "AND j.can_defer=1 AND j.remote_id IS NOT NULL AND j.outcome IS NULL "
+            "AND coalesce(j.deferred_until,'')<c.wake_at AND a.conversation_id IS NULL "
+            "AND a.origin IN ('autonomous','maintenance') "
+            "ON CONFLICT(call_id,kind,target_at) DO NOTHING",
+            (timestamp(self.clock.now()),),
+        )
 
     def try_sleep(self, tx: sqlite3.Connection) -> bool:
         state = tx.execute("SELECT * FROM characters WHERE id='main'").fetchone()
         if state["paused"] or state["phase"] != Phase.WINDING_DOWN:
             return False
         occupied = tx.execute(
-            "SELECT (SELECT count(*) FROM work WHERE status IN ('running','unknown')) + "
+            "SELECT (SELECT count(*) FROM work w WHERE w.status IN ('running','unknown') "
+            "AND NOT (w.status='running' AND EXISTS(SELECT 1 FROM tool_calls t JOIN remote_jobs j "
+            "ON j.call_id=t.id WHERE t.work_id=w.id AND j.outcome IS NULL AND j.deferred_until>=? "
+            "AND j.deferred_until>?))) + "
             "(SELECT count(*) FROM activities WHERE status='running') + "
             "(SELECT count(*) FROM deliveries WHERE status IN "
-            "('pending','sending','unknown'))"
+            "('pending','sending','unknown'))",
+            (state["wake_at"], timestamp(self.clock.now())),
         ).fetchone()[0]
         if occupied:
             return False
@@ -185,35 +235,41 @@ class Lifecycle:
         return self.state()
 
     def start_work(self, kind: str, activity_id: str | None = None) -> str:
+        with self.db.transaction() as tx:
+            return self.start_work_in(tx, kind, activity_id)
+
+    def start_work_in(self, tx, kind: str, activity_id: str | None = None) -> str:
         work_id = str(uuid4())
         now = timestamp(self.clock.now())
-        with self.db.transaction() as tx:
-            self.check_admission(tx, activity_id)
-            tx.execute(
-                "INSERT INTO work(id,activity_id,kind,status,started_at) VALUES(?,?,?,'running',?)",
-                (work_id, activity_id, kind, now),
-            )
-            audit(tx, "work.started", work_id, {"kind": kind, "activity_id": activity_id}, now)
+        self.check_admission(tx, activity_id)
+        tx.execute(
+            "INSERT INTO work(id,activity_id,kind,status,started_at) VALUES(?,?,?,'running',?)",
+            (work_id, activity_id, kind, now),
+        )
+        audit(tx, "work.started", work_id, {"kind": kind, "activity_id": activity_id}, now)
         return work_id
 
     def finish_work(self, work_id: str, outcome: WorkOutcome, *, detail: str = "") -> None:
+        with self.db.transaction() as tx:
+            self.finish_work_in(tx, work_id, outcome, detail=detail)
+
+    def finish_work_in(self, tx, work_id: str, outcome: WorkOutcome, *, detail: str = "") -> None:
         if outcome not in ("succeeded", "failed", "cancelled", "unknown"):
             raise ValueError("未知的工作结果")
         now = timestamp(self.clock.now())
-        with self.db.transaction() as tx:
-            row = tx.execute("SELECT * FROM work WHERE id=?", (work_id,)).fetchone()
-            if not row:
-                raise NotFound("工作不存在")
-            if row["status"] not in ("running", "unknown"):
-                if row["status"] == outcome:
-                    return
-                raise Conflict("已经结束的工作不能改写结果")
-            tx.execute(
-                "UPDATE work SET status=?,detail=?,finished_at=? WHERE id=?",
-                (outcome, detail, now, work_id),
-            )
-            audit(tx, "work.finished", work_id, {"outcome": outcome, "detail": detail}, now)
-            self.try_sleep(tx)
+        row = tx.execute("SELECT * FROM work WHERE id=?", (work_id,)).fetchone()
+        if not row:
+            raise NotFound("工作不存在")
+        if row["status"] not in ("running", "unknown"):
+            if row["status"] == outcome:
+                return
+            raise Conflict("已经结束的工作不能改写结果")
+        tx.execute(
+            "UPDATE work SET status=?,detail=?,finished_at=? WHERE id=?",
+            (outcome, detail, now, work_id),
+        )
+        audit(tx, "work.finished", work_id, {"outcome": outcome, "detail": detail}, now)
+        self.try_sleep(tx)
 
     @asynccontextmanager
     async def work(self, kind: str, activity_id: str | None = None) -> AsyncIterator[str]:
@@ -232,9 +288,30 @@ class Lifecycle:
         """进程重启只核对持久状态，未知副作用不自动重试。"""
         now = timestamp(self.clock.now())
         with self.db.transaction() as tx:
+            # 向量查询只读。没有同时提交到本机的向量不能使用，供应商的实际用量另行核对。
+            incomplete = (
+                "SELECT id FROM model_calls WHERE operation='embedding' AND status='running'"
+            )
+            tx.execute(
+                f"UPDATE reservations SET state='unknown' WHERE id IN ({incomplete}) "
+                "AND state='reserved'"
+            )
+            tx.execute(
+                "UPDATE work SET status='failed',detail='未收到向量，使用关键词',finished_at=? "
+                "WHERE id IN (SELECT work_id FROM model_calls WHERE operation='embedding' "
+                "AND status='running')",
+                (now,),
+            )
+            tx.execute(
+                "UPDATE model_calls SET status='failed',error_kind='interrupted',finished_at=? "
+                "WHERE operation='embedding' AND status='running'",
+                (now,),
+            )
             changed = tx.execute(
                 "UPDATE work SET status='unknown',detail='进程中断，等待结果核对' "
-                "WHERE status='running'"
+                "WHERE status='running' AND NOT EXISTS (SELECT 1 FROM remote_jobs j "
+                "JOIN tool_calls t ON t.id=j.call_id WHERE t.work_id=work.id "
+                "AND j.state IN ('waiting','polling','held','received'))"
             ).rowcount
             tx.execute(
                 "UPDATE deliveries SET status='unknown',error='进程中断，需核对回执',updated_at=? "

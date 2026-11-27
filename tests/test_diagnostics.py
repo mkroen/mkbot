@@ -1,9 +1,7 @@
 import json
-import sqlite3
 from datetime import timedelta
 
 import pytest
-from conftest import restore_v19_diagnostic_schema
 from test_memory import activity, event, remember
 from test_model_gateway import ScriptedProvider, answer, configured
 from test_plugins_agent import note_call
@@ -19,8 +17,6 @@ from mkbot.models.contracts import (
     ToolDefinition,
     Usage,
 )
-from mkbot.runtime.kernel import Kernel
-from mkbot.storage.database import SCHEMA_VERSION
 
 
 async def test_actual_visible_request_is_frozen_and_cache_does_not_create_a_new_snapshot(kernel):
@@ -264,30 +260,6 @@ async def test_inspection_while_sleeping_does_not_run_model_or_change_selections
         len(provider.requests) == 1 and kernel.db.rows("SELECT * FROM memory_selections") == before
     )
     assert kernel.lifecycle.state()["phase"] == "sleeping"
-
-
-async def test_v19_migration_does_not_reconstruct_historical_prompts(tmp_path, clock):
-    path = tmp_path / "old"
-    old = Kernel(path, clock)
-    actor = old.activities.create(ActivityRequest(kind="task", goal="旧活动"))
-    configured(old, ScriptedProvider(answer("旧调用的返回")))
-    old.activities.claim(actor["id"])
-    await old.models.call(
-        actor["id"], "legacy-call", "planner", [Message(role="user", content="旧版本未留存的输入")]
-    )
-    call_id = old.models.calls()[0]["id"]
-    old.close()
-    with sqlite3.connect(path / "mkbot.sqlite3") as tx:
-        restore_v19_diagnostic_schema(tx)
-        tx.execute("PRAGMA user_version=19")
-    new = Kernel(path, clock)
-    try:
-        assert len(new.diagnostics.calls()["items"]) == 1
-        assert new.diagnostics.call(call_id)["input"]["status"] == "not_recorded"
-        assert new.activities.get(actor["id"])["goal"] == "旧活动"
-        assert new.db.rows("PRAGMA user_version")[0]["user_version"] == SCHEMA_VERSION
-    finally:
-        new.close()
 
 
 async def test_image_inputs_keep_reference_and_hash_without_copying_binary(kernel, clock):

@@ -12,17 +12,38 @@ from mkbot.domain.errors import (
     Conflict,
     ContextInvalidated,
     NotFound,
+    StaleActivityContext,
 )
 from mkbot.domain.models import ActivityRequest
+from mkbot.memory.retrieval import match, terms
+from mkbot.runtime import plan_reading
 from mkbot.runtime.clock import timestamp
 from mkbot.runtime.lifecycle import audit
+from mkbot.runtime.personal_plans import PersonalPlans
 from mkbot.runtime.plan_changes import PlanChanges
 from mkbot.runtime.plan_followup import PlanFollowup
 from mkbot.runtime.planning import ManualPlan, PlanEdit, PlanOutcome, PlanPromise, PlanProposal
 from mkbot.runtime.scheduling import SchedulerSettings
+from mkbot.storage.database import encode
 
 if TYPE_CHECKING:
     from mkbot.runtime.kernel import Kernel
+
+PLAN_EXCERPT_CHARS = 500
+
+
+def _plan_excerpt(text, query, words):
+    width = PLAN_EXCERPT_CHARS
+    last = len(text) - width
+    start = 0
+    if words:
+        # 窗口相互重叠，跨越切点的交付标准仍能连贯呈现。等分时沿用原文靠前的部分。
+        offsets = [*range(0, last, width // 2), last]
+        start = max(
+            offsets,
+            key=lambda offset: match(text[offset : offset + width], query, words)["relevance"],
+        )
+    return ("…" if start else "") + text[start : start + width] + ("…" if start < last else "")
 
 
 class PlanService:
@@ -30,6 +51,7 @@ class PlanService:
         self.k, self.db, self.clock = kernel, kernel.db, kernel.clock
         self.followup = PlanFollowup(kernel)
         self.changes = PlanChanges(kernel)
+        self.personal = PersonalPlans(kernel)
 
     def settings(self) -> SchedulerSettings:
         return SchedulerSettings.model_validate(self.k.config.get("scheduler")["content"])
@@ -64,10 +86,10 @@ class PlanService:
             )
         ]
 
-    def _validate_due(self, due_at, *, model: bool) -> None:
+    def _validate_due(self, due_at, *, model: bool, now=None) -> None:
         if due_at is None:
             return
-        minimum = self.clock.now() + timedelta(
+        minimum = (now or self.clock.now()) + timedelta(
             seconds=self.settings().minimum_plan_interval_seconds if model else 0
         )
         if due_at < minimum:
@@ -356,24 +378,80 @@ class PlanService:
         self.k.notify()
         return self.get(plan_id)
 
-    def context(self, activity_id: str) -> list[dict]:
+    @staticmethod
+    def _quoted_plans(tx, audience, delivery_ids):
+        cited = {}
+        if delivery_ids:
+            for row in tx.execute(
+                "SELECT d.id,coalesce(p.activity_id,c.plan_id,r.plan_id) AS plan_id "
+                "FROM deliveries d LEFT JOIN activity_plans p "
+                "ON d.id=p.announcement_delivery_id OR d.id=p.fulfillment_delivery_id "
+                "LEFT JOIN plan_changes c ON c.notice_delivery_id=d.id "
+                "LEFT JOIN plan_runs r ON r.activity_id=d.activity_id "
+                "AND r.plan_id=json_extract(d.payload,'$.plan_progress_id') "
+                "WHERE d.conversation_id=? AND d.status='sent' "
+                "AND d.id IN (SELECT value FROM json_each(?)) "
+                "ORDER BY d.rowid",
+                (audience, encode(delivery_ids)),
+            ):
+                if row["plan_id"]:
+                    cited.setdefault(row["plan_id"], []).append("delivery:" + row["id"])
+        return cited
+
+    @staticmethod
+    def _context_candidates(tx, activity_id, audience, query, words, cited):
+        rows = tx.execute(
+            "SELECT a.id,a.goal,p.acceptance_criteria,p.next_step,p.beneficiary_id,"
+            "a.id IN (SELECT plan_id FROM plan_runs WHERE activity_id=?) AS own_run "
+            "FROM activity_plans p JOIN activities a ON a.id=p.activity_id "
+            "WHERE a.conversation_id IS ? AND a.status IN ('waiting','paused') AND "
+            "NOT EXISTS (SELECT 1 FROM context_invalidations c WHERE c.activity_id=a.id) "
+            "ORDER BY own_run DESC,a.updated_at DESC,a.rowid DESC",
+            (activity_id, audience),
+        )
+        if not words and not cited:
+            return rows
+        senders = {
+            row[0]
+            for row in tx.execute(
+                "SELECT DISTINCT e.source||'/'||e.sender_id FROM inbox_leases l "
+                "JOIN events e ON e.id=l.event_id "
+                "WHERE l.activity_id=? AND e.conversation_id=? AND NOT EXISTS "
+                "(SELECT 1 FROM memory_suppression WHERE source_id='event:'||e.id)",
+                (activity_id, audience),
+            )
+        }
+
+        def relevance(row):
+            text = "\n".join((row["goal"], row["acceptance_criteria"], row["next_step"]))
+            score = match(text, query, words)["relevance"]
+            return (
+                row["own_run"],
+                row["id"] in cited,
+                score,
+                bool(score and row["beneficiary_id"] in senders),
+            )
+
+        return sorted(rows, key=relevance, reverse=True)
+
+    def context(
+        self, activity_id: str, *, query: str = "", quoted_deliveries=(), preferred=()
+    ) -> list[dict]:
         """自己的目标进入自己的空闲上下文；私聊计划仅在原会话中出现。"""
         with self.db.transaction() as tx:
             self.k.lifecycle.check_admission(tx, activity_id)
             audience = tx.execute(
                 "SELECT conversation_id FROM activities WHERE id=?", (activity_id,)
             ).fetchone()[0]
-            rows = tx.execute(
-                "SELECT a.id,a.goal,a.status,a.due_at,p.next_step,p.progress,p.last_result "
-                "FROM activity_plans p JOIN activities a ON a.id=p.activity_id "
-                "WHERE a.conversation_id IS ? AND a.status IN ('waiting','paused') AND "
-                "NOT EXISTS (SELECT 1 FROM context_invalidations c WHERE c.activity_id=a.id) "
-                "ORDER BY a.id IN (SELECT plan_id FROM plan_runs WHERE activity_id=?) DESC, "
-                "a.updated_at DESC,a.rowid DESC LIMIT 5",
-                (audience, activity_id),
-            ).fetchall()
+            cited = self._quoted_plans(tx, audience, quoted_deliveries)
+            words = terms(query)
             result = []
-            for row in rows:
+            candidates = self._context_candidates(tx, activity_id, audience, query, words, cited)
+            if preferred:
+                candidates = sorted(candidates, key=lambda row: row["id"] not in preferred)
+            for row in candidates:
+                if len(result) == 5:
+                    break
                 try:
                     self.k.memory.inherit_context_in(tx, row["id"], activity_id)
                     self.k.memory.select_activity_scope_in(tx, row["id"], activity_id)
@@ -421,6 +499,15 @@ class PlanService:
                     if d["snapshot_version"] is not None and not d["blocker"]
                 ][:3]
                 entry = result[-1]
+                if row["own_run"]:
+                    if choice := self.personal.for_run_in(tx, activity_id):
+                        entry["scheduling_choice"] = choice
+                    if entry["terms_revision"] == entry["progress_terms_revision"] and (
+                        stop := plan_reading.previous_stop_in(self.k, tx, activity_id)
+                    ):
+                        entry["previous_reading_stop"] = stop
+                if row["id"] in cited:
+                    entry["quoted_sources"] = cited[row["id"]]
                 question = tx.execute(
                     "SELECT revision FROM curiosity_questions WHERE plan_id=?", (row["id"],)
                 ).fetchone()
@@ -436,6 +523,10 @@ class PlanService:
                     entry["prerequisites"]
                 )
                 entry["evidence"] = entry["evidence"][-10:]
+                if not row["own_run"]:
+                    for source in entry["evidence"]:
+                        source.pop("read", None)
+                        source.pop("name", None)
                 for name in ("announcement", "fulfillment"):
                     if entry[name]:
                         entry[name] = {key: entry[name][key] for key in ("id", "status", "sent_at")}
@@ -455,8 +546,8 @@ class PlanService:
                         "last_result",
                         "acceptance_criteria",
                     ):
-                        if len(entry[name]) > 500:
-                            entry[name] = entry[name][:500] + "…"
+                        if len(entry[name]) > PLAN_EXCERPT_CHARS:
+                            entry[name] = _plan_excerpt(entry[name], query, words)
                             entry["summary_truncated"] = True
             return result
 
@@ -568,6 +659,10 @@ class PlanService:
                     "INSERT INTO plan_runs(activity_id,plan_id) VALUES(?,?)", (child, row["id"])
                 )
                 tx.execute(
+                    "UPDATE personal_schedules SET run_id=? WHERE plan_id=? AND planned_version=?",
+                    (child, row["id"], row["version"]),
+                )
+                tx.execute(
                     "UPDATE activities SET due_at=NULL,version=version+1,updated_at=? WHERE id=?",
                     (now, row["id"]),
                 )
@@ -594,7 +689,7 @@ class PlanService:
             if any(d["blocker"] for d in plan["dependencies"]):
                 raise Conflict("前置目标发生变化，需要先核对")
             if outcome.delivery_text.strip() and not plan["conversation_id"]:
-                raise Conflict("内部目标没有可以发送进展的会话")
+                raise Conflict("内部目标没有可以发送进展的会话。请省略 delivery_text，保存本轮记录")
             self.followup.record_evidence_in(tx, plan_id, activity_id, outcome.evidence_refs)
             if outcome.decision == "completed":
                 if (
@@ -662,7 +757,10 @@ class PlanService:
         valid = True
         if outcome:
             try:
+                self.k.memory._assert_context(tx, plan_id)
                 self.k.memory.inherit_context_in(tx, activity_id, plan_id)
+            except StaleActivityContext:
+                outcome, valid = None, False
             except ContextInvalidated:
                 self.k.memory._invalidate_activities(
                     tx, {activity_id, plan_id}, "目标收尾时发现依据已失效"

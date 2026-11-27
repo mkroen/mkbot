@@ -251,18 +251,39 @@ class Commitments:
             "has_more": data["has_more"] or len(items) < len(data["items"]),
         }, budget
 
-    def attention(self, conversation, participants):
+    def attention_terms(self, conversation, subject):
+        """保留有效承诺的排队权重；最早的相关期限单独用于判断是否打断。"""
         with self.db.read() as tx:
-            for person in participants:
-                data = self.for_person_in(
-                    tx, person["source"] + "/" + person["sender"], conversation
-                )
-                if any(
-                    p["feedback"]["needs_changes"] or p["status"] not in TERMINAL
-                    for p in data["items"]
+            rows = tx.execute(
+                """SELECT a.id,a.status,p.deadline_at FROM activity_plans p
+                   JOIN activities a ON a.id=p.activity_id WHERE a.conversation_id=?
+                   AND p.beneficiary_id=? AND (a.status NOT IN ('completed','failed','cancelled')
+                   OR EXISTS (SELECT 1 FROM commitment_feedback f WHERE f.plan_id=a.id
+                   AND f.kind='needs_changes' AND f.terms_revision=p.terms_revision
+                   AND f.redacted=0))
+                   ORDER BY p.deadline_at IS NULL,p.deadline_at,a.rowid""",
+                (conversation, subject),
+            )
+            for plan in rows:
+                try:
+                    self.k.memory._assert_context(tx, plan["id"])
+                except ContextInvalidated:
+                    continue
+                if (
+                    plan["status"] not in TERMINAL
+                    or self.details_in(tx, plan["id"])["needs_changes"]
                 ):
-                    return self.k.relationships.settings().commitment_bonus
-        return 0
+                    return self.k.relationships.settings().commitment_bonus, plan["deadline_at"]
+        return 0, None
+
+    def attention(self, conversation, participants):
+        return max(
+            (
+                self.attention_terms(conversation, p["source"] + "/" + p["sender"])[0]
+                for p in participants
+            ),
+            default=0,
+        )
 
     def respond(self, plan_id, request, *, conversation_id=None):
         self.k.plans.reconcile()

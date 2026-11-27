@@ -1,7 +1,7 @@
 """主动联系的对象许可、打扰限制和明确决策。"""
 
 from datetime import datetime
-from typing import Literal
+from typing import Annotated, Literal
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from pydantic import Field, field_validator, model_validator
@@ -87,6 +87,9 @@ class OutreachDecision(StrictModel):
     reason: str = Field(min_length=1, max_length=1500)
     text: str = Field(default="", max_length=6000)
     revisit_at: datetime | None = None
+    same_as: dict[str, Annotated[int, Field(ge=1, le=6)]] = Field(
+        default_factory=dict, max_length=3, description="本次资料 ID 对应意思完全相同的对照陈述编号"
+    )
 
     _utc = field_validator("revisit_at")(lambda value: utc(value) if value else None)
 

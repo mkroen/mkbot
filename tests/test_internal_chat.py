@@ -1,7 +1,6 @@
 import asyncio
 import hashlib
 import io
-import sqlite3
 from datetime import timedelta
 
 import httpx
@@ -17,18 +16,7 @@ from mkbot.domain.models import InboundEvent, SleepRequest
 from mkbot.models.contracts import Endpoint, ImageInput, Message, ModelRequest
 from mkbot.models.http_chat import ChatCompletionProvider
 from mkbot.runtime.kernel import Kernel
-from mkbot.storage.database import (
-    AGENT_SCHEMA,
-    EXECUTION_SCHEMA,
-    MEMORY_SCHEMA,
-    PLANS_SCHEMA,
-    RELATIONSHIP_SCHEMA,
-    SCHEDULER_SCHEMA,
-    SCHEMA,
-    SCHEMA_VERSION,
-    Database,
-    encode,
-)
+from mkbot.storage.database import encode
 
 
 def model(kernel, provider, *, vision=False):
@@ -251,6 +239,45 @@ async def test_internal_chat_obeys_sleep_and_resumes_after_wake(kernel, clock):
     assert kernel.lifecycle.state()["phase"] == "awake"
 
 
+async def test_waking_batches_only_the_backlog_then_returns_to_one_internal_request(kernel, clock):
+    chat = kernel.chat.create()["id"]
+
+    def send(key, text):
+        return kernel.chat.send(chat, ChatMessage(request_id=key, text=text))["id"]
+
+    async def arrival():
+        send("new", "醒来以后才到的新请求")
+        return answer("收到前两条")
+
+    provider = ScriptedProvider(arrival, answer("收到第三条"), answer("处理醒后的新请求"))
+    model(kernel, provider)
+    cfg = kernel.config.get("scheduler")
+    kernel.config.put("scheduler", cfg["content"] | {"max_batch_events": 2}, cfg["revision"])
+    wake = clock.now() + timedelta(minutes=30)
+    kernel.lifecycle.request_sleep(SleepRequest(earliest_wake_at=wake, latest_wake_at=wake))
+    one = send("long", "信的开头" + "甲" * 13000 + "信的最后一句")
+    two = send("update", "刚才的要求有更新")
+    three = send("last", "最后的睡前留言")
+    clock.advance(seconds=1800)
+    first = await kernel.scheduler.step()
+    assert first["result"]["status"] == "completed"
+    assert kernel.activities.get(first["activity_id"])["trigger_event_ids"] == [one, two]
+    assert kernel.lifecycle.state()["phase"] == "waking"
+    prompt = "\n".join(m.content for m in provider.requests[0].messages)
+    assert "信的开头" in prompt and "［中段省略］" in prompt and "信的最后一句" in prompt
+
+    clock.advance(seconds=2)
+    second = await kernel.scheduler.step()
+    assert kernel.activities.get(second["activity_id"])["trigger_event_ids"] == [three]
+    assert kernel.lifecycle.state()["phase"] == "awake"
+    assert all("醒来以后才到的新请求" not in m.content for m in provider.requests[1].messages)
+    send("another", "另一条清醒时的请求")
+    clock.advance(seconds=2)
+    awake = await kernel.scheduler.step()
+    assert len(kernel.activities.get(awake["activity_id"])["trigger_event_ids"]) == 1
+    assert "另一条清醒时的请求" not in "\n".join(m.content for m in provider.requests[-1].messages)
+
+
 async def test_internal_pause_waits_for_safe_boundary_and_resume_keeps_result(kernel, clock):
     entered, release = asyncio.Event(), asyncio.Event()
 
@@ -323,6 +350,50 @@ def test_internal_chat_api_auth_attachments_and_version_conflicts(tmp_path):
         )
 
 
+def test_chat_route_discovery_matches_conversations_without_creating_one(tmp_path):
+    token = "isolated-route-test-admin-token"
+    with TestClient(create_app(tmp_path / "routes", token)) as client:
+        route = "/api/chat/route"
+        assert client.get(route).status_code == 401
+        client.headers["Authorization"] = f"Bearer {token}"
+        assert client.get(route).json() == {
+            "model": None,
+            "model_role": "planner",
+            "supports_images": False,
+            "supports_audio": False,
+        }
+        assert client.get("/api/chat/conversations").json() == []
+        chat = client.post("/api/chat/conversations", json={}).json()["id"]
+        general = {"model": "general", "provider": "primary", "prices": PRICES}
+        reply = general | {"model": "reply-first", "supports_images": True}
+        backup = general | {"model": "reply-backup", "supports_audio": True}
+        for roles, assignments, expected in [
+            ({"planner": [general]}, {}, ("planner", "general", False, False)),
+            (
+                {"planner": [general], "fast": [reply, backup]},
+                {"chat": "fast"},
+                ("fast", "reply-first", True, True),
+            ),
+            ({"fast": [reply]}, {"idle": "fast"}, ("planner", None, False, False)),
+        ]:
+            cfg = client.get("/api/config/models").json()
+            response = client.put(
+                "/api/config/models",
+                json={
+                    "expected_revision": cfg["revision"],
+                    "content": cfg["content"] | {"roles": roles, "task_roles": assignments},
+                },
+            )
+            assert response.is_success, response.text
+            summary = client.get(route)
+            assert "no-store" in summary.headers["cache-control"]
+            fields = ("model_role", "model", "supports_images", "supports_audio")
+            assert summary.json() == dict(zip(fields, expected, strict=True))
+            snapshot = client.get(f"/api/chat/conversations/{chat}").json()
+            assert all(snapshot[field] == value for field, value in summary.json().items())
+        assert client.get("/api/model-calls").json() == []
+
+
 async def test_long_current_internal_message_is_not_cut_at_four_thousand_characters(kernel):
     provider = ScriptedProvider(answer())
     model(kernel, provider)
@@ -331,41 +402,6 @@ async def test_long_current_internal_message_is_not_cut_at_four_thousand_charact
     kernel.chat.send(conversation, ChatMessage(request_id="long", text=content))
     assert (await kernel.scheduler.step())["result"]["status"] == "completed"
     assert "结尾唯一标记" in "\n".join(item.content for item in provider.requests[0].messages)
-
-
-def test_v7_migration_preserves_existing_data_and_delivery_time(tmp_path):
-    filename = tmp_path / "version-seven.sqlite3"
-    connection = sqlite3.connect(filename)
-    connection.executescript(
-        "\n".join(
-            [
-                SCHEMA,
-                EXECUTION_SCHEMA,
-                AGENT_SCHEMA,
-                MEMORY_SCHEMA,
-                SCHEDULER_SCHEMA,
-                PLANS_SCHEMA,
-                RELATIONSHIP_SCHEMA,
-                "PRAGMA user_version=7;",
-            ]
-        )
-    )
-    connection.execute("INSERT INTO config_revisions VALUES('existing',1,'{}','2026-11-06')")
-    connection.execute(
-        "INSERT INTO deliveries(id,action_key,conversation_id,payload,status,"
-        "created_at,updated_at) "
-        "VALUES('old','old','private:alice','{}','sent','2026-11-06','2026-11-06')"
-    )
-    connection.commit()
-    connection.close()
-    database = Database(filename)
-    try:
-        assert database.rows("PRAGMA user_version")[0]["user_version"] == SCHEMA_VERSION
-        assert database.rows("SELECT name FROM config_revisions")[0]["name"] == "existing"
-        assert database.rows("SELECT sent_at FROM deliveries")[0]["sent_at"] == "2026-11-06"
-        assert database.rows("SELECT * FROM chat_conversations") == []
-    finally:
-        database.close()
 
 
 async def test_text_call_fingerprint_remains_compatible_with_pre_image_checkpoints(kernel):

@@ -58,6 +58,11 @@ class ConsolidationCandidate(StrictModel):
     importance: float = Field(default=0.5, ge=0, le=1)
     valid_until: datetime | None = None
     comparison: MemoryComparison | None = None
+    comparisons: list[MemoryComparison] = Field(default_factory=list)
+
+    @property
+    def targets(self) -> list[MemoryComparison]:
+        return [self.comparison] if self.comparison else self.comparisons
 
     @field_validator("subjects", "source_refs")
     @classmethod
@@ -73,6 +78,9 @@ class ConsolidationCandidate(StrictModel):
 
     @model_validator(mode="after")
     def grounded_state(self):
+        ids = [item.memory_id for item in self.targets]
+        if (self.comparison and self.comparisons) or len(ids) != len(set(ids)):
+            raise ValueError("请在同一比较清单中逐条列出不同的旧记忆")
         if not self.content.strip():
             raise ValueError("记忆内容不能为空")
         if self.kind == "current_state" and self.valid_until is None:

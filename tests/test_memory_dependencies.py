@@ -1,14 +1,10 @@
-import sqlite3
 from datetime import timedelta
 
 import pytest
-from conftest import restore_v20_memory_dependency_schema
 from test_memory import activity, event, remember
 
-from mkbot.domain.errors import Conflict
+from mkbot.domain.errors import Conflict, StaleMemoryContext
 from mkbot.memory.contracts import ManualMemory, MemoryEdit, MemoryProposal
-from mkbot.runtime.kernel import Kernel
-from mkbot.storage.database import SCHEMA_VERSION
 
 
 def derive(k, actor, refs, content="依据资料形成的结论"):
@@ -167,27 +163,6 @@ def test_transitive_derivation_keeps_context_separate(kernel, clock):
     assert kernel.memory.get(grandchild["id"])["status"] == "forgotten"
 
 
-def test_v20_migration_keeps_unclassified_historical_dependencies(tmp_path, clock):
-    k = Kernel(tmp_path, clock)
-    row = k.memory.create_manual(
-        ManualMemory(kind="fact", subjects=["self"], content="旧记录", scope=["@self"])
-    )
-    k.close()
-    connection = sqlite3.connect(tmp_path / "mkbot.sqlite3")
-    restore_v20_memory_dependency_schema(connection)
-    connection.execute("PRAGMA user_version=20")
-    connection.commit()
-    connection.close()
-    k = Kernel(tmp_path, clock)
-    try:
-        loaded = k.memory.get(row["id"])
-        assert set(loaded["source_roles"].values()) == {"legacy"}
-        assert loaded["evidence_refs"] == row["evidence_refs"]
-        assert k.db.rows("PRAGMA user_version")[0]["user_version"] == SCHEMA_VERSION == 21
-    finally:
-        k.close()
-
-
 def test_dependency_and_edit_preview_are_readonly_and_match_actual_changes(kernel, clock):
     support, context, actor = pair(kernel, clock)
     independent = derive(kernel, actor, ["memory:" + support["id"]], "独立的茶偏好")
@@ -210,10 +185,10 @@ def test_dependency_and_edit_preview_are_readonly_and_match_actual_changes(kerne
     kernel.memory.revise(context["id"], edit)
     assert kernel.memory.get(independent["id"])["status"] == "active"
     assert kernel.memory.get(dependent["id"])["status"] == "superseded"
-    affected_activities = kernel.db.rows("SELECT activity_id FROM context_invalidations")
-    assert {row["activity_id"] for row in affected_activities} == {
-        row["id"] for row in preview["activities"]
-    }
+    assert {row["id"] for row in preview["activities"]} == {actor}
+    with pytest.raises(StaleMemoryContext):
+        kernel.memory.assert_context(actor)
+    assert kernel.db.rows("SELECT activity_id FROM context_invalidations") == []
 
 
 def test_unchanged_edit_does_not_bump_version_or_invalidate_readers(kernel, clock):

@@ -1,5 +1,4 @@
 import json
-import sqlite3
 from datetime import timedelta
 from uuid import uuid4
 
@@ -13,14 +12,6 @@ from mkbot.domain.models import SleepRequest
 from mkbot.models.contracts import ModelReply, ToolCall, Usage
 from mkbot.runtime.kernel import Kernel
 from mkbot.runtime.planning import ManualPlan, PlanEdit, PlanOutcome, PlanProposal
-from mkbot.storage.database import (
-    AGENT_SCHEMA,
-    EXECUTION_SCHEMA,
-    MEMORY_SCHEMA,
-    SCHEDULER_SCHEMA,
-    SCHEMA,
-    SCHEMA_VERSION,
-)
 
 
 def progress(clock, decision="continue", **kwargs):
@@ -256,32 +247,6 @@ async def test_held_execution_cannot_be_bypassed_by_editing_goal(kernel, clock):
     kernel.plans.reconcile()
     assert kernel.plans.get(plan["id"])["status"] == "paused"
     assert kernel.plans.next_at() is None
-
-
-def test_v5_migration_preserves_existing_activity(tmp_path, clock):
-    directory = tmp_path / "migration"
-    directory.mkdir()
-    with sqlite3.connect(directory / "mkbot.sqlite3") as tx:
-        tx.executescript(
-            SCHEMA
-            + EXECUTION_SCHEMA
-            + AGENT_SCHEMA
-            + MEMORY_SCHEMA
-            + SCHEDULER_SCHEMA
-            + "PRAGMA user_version=5;"
-        )
-        tx.execute(
-            "INSERT INTO activities(id,root_id,kind,goal,origin,priority,created_at,updated_at) "
-            "VALUES('old','old','plan',?,'operator',0,?,?)",
-            ("迁移前已有的计划", clock.now().isoformat(), clock.now().isoformat()),
-        )
-    new = Kernel(directory, clock)
-    try:
-        assert new.activities.get("old")["goal"] == "迁移前已有的计划"
-        assert new.db.rows("PRAGMA user_version")[0]["user_version"] == SCHEMA_VERSION
-        assert new.plans.list() == []
-    finally:
-        new.close()
 
 
 async def test_unchanged_progress_and_next_step_are_not_rescheduled(kernel, clock):

@@ -7,6 +7,30 @@ class MemoryDependencies:
     def __init__(self, memory):
         self.memory, self.db = memory, memory.db
 
+    @staticmethod
+    def incoming_forget_preview_in(tx, memory_id, offset, limit):
+        sources = """ FROM memory_evidence m JOIN events e ON e.id=substr(m.source_id,7)
+            JOIN inbox i ON i.event_id=e.id LEFT JOIN chat_conversations c ON c.id=e.conversation_id
+            WHERE m.memory_id=? AND m.source_id LIKE 'event:%' AND e.kind IN ('private','group')
+            AND i.status!='ignored' AND NOT EXISTS (SELECT 1 FROM memory_suppression s
+                WHERE s.source_id=m.source_id)"""
+        totals = tx.execute(
+            "SELECT count(*) AS total,count(*) FILTER (WHERE i.status IN ('pending','deferred')) "
+            "AS waiting" + sources,
+            (memory_id,),
+        ).fetchone()
+        items = [
+            dict(row)
+            for row in tx.execute(
+                "SELECT e.id,e.received_at,e.sender_id,c.title AS chat_title,m.role,"
+                "substr(coalesce(json_extract(e.payload,'$.text'),''),1,121) AS excerpt"
+                + sources
+                + " ORDER BY (m.role='scope'), e.received_at DESC,e.rowid DESC LIMIT ? OFFSET ?",
+                (memory_id, limit, offset),
+            )
+        ]
+        return dict(totals) | {"items": items, "offset": offset}
+
     def _memories(self, tx, ids):
         return [
             dict(row)
@@ -79,15 +103,8 @@ class MemoryDependencies:
     def preview_edit(self, memory_id, edit):
         with self.db.read() as tx:
             old, values, affected, sharing = self.memory._edit_plan_in(tx, memory_id, edit)
-            direct = {
-                row[0]
-                for row in tx.execute(
-                    "SELECT DISTINCT activity_id FROM memory_selections WHERE memory_id IN "
-                    "(SELECT value FROM json_each(?))",
-                    (encode(sorted(affected)),),
-                )
-            }
-            activities = self.memory._activity_closure_in(tx, direct)
+            direct = self.memory.readers_in(tx, affected, history=sharing)
+            activities = self.memory._activity_closure_in(tx, direct) if sharing else direct
             rows = [
                 dict(row)
                 for row in tx.execute(
@@ -115,7 +132,12 @@ class MemoryDependencies:
                 "memories": self._memories(tx, affected),
                 "activities": rows,
                 "related_limit": 50,
-                "note": "预览基于当前版本的已登记关系；保存时重新检查版本。"
-                "内容/有效期变更影响内容依赖，范围变化检查全部依赖；层级与重要性不作废派生事实。"
-                "当前直接读过旧版本的工作仍需重新构建，已送达消息不会撤回。",
+                "note": (
+                    "共享范围变化会清理当前及历史读者的相关上下文、插件副本和待发草稿。"
+                    if sharing
+                    else "运行中的活动会在原预算内刷新资料。旧草稿将撤回，"
+                    "原请求仍有效时可重新生成回复。"
+                    if values
+                    else "所选字段与当前记录相同。"
+                ),
             }

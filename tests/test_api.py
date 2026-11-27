@@ -119,6 +119,9 @@ def test_all_management_routes_require_auth(client):
         "memory-sources/event:missing",
         "config/consolidation",
         "config/self_context",
+        "chat/conversations/missing/stream",
+        "reading/materials",
+        "plugins",
         "character/body",
         "config/body",
     ):
@@ -131,6 +134,40 @@ def test_all_management_routes_require_auth(client):
     assert TOKEN not in response.text
     client.headers["Authorization"] = f"Bearer {TOKEN}"
     assert client.get("/api/status").status_code == 200
+    assert client.get("/api/chat/conversations/missing/stream").status_code == 404
+
+
+def test_plugin_control_is_authenticated_revision_checked_and_reports_effective_state(client):
+    current = next(r for r in client.get("/api/plugins").json() if r["id"] == "reader")
+    path = "/api/plugins/reader"
+    payload = {"expected_revision": current["revision"], "enabled": False}
+    assert client.put(path, json=payload, headers={"Authorization": ""}).status_code == 401
+    disabled = client.put(path, json=payload)
+    assert disabled.status_code == 200 and disabled.json()["status"] == "disabled"
+    assert client.put(path, json=payload | {"enabled": True}).status_code == 409
+    enabled = client.put(
+        path, json={"expected_revision": disabled.json()["revision"], "enabled": True}
+    )
+    assert enabled.status_code == 200 and enabled.json()["status"] == "active"
+    assert client.put("/api/plugins/absent", json=payload).status_code == 404
+
+
+def test_personal_reading_upload_is_private_and_rejects_empty_snapshots(client):
+    path = "/api/reading/materials"
+    imported = client.post(path, params={"name": "月相.htm"}, content="<p>观测记录</p>".encode())
+    assert imported.status_code == 201 and imported.json()["model_access"] == "text"
+    assert client.get(path).json()["items"][0]["id"] == imported.json()["id"]
+    chat = client.post("/api/chat/conversations", json={}).json()["id"]
+    assert (
+        client.get(f"/api/chat/conversations/{chat}/assets/{imported.json()['id']}").status_code
+        == 404
+    )
+    assert (
+        client.post(path, params={"name": "无正文.html"}, content=b"<style>p{}</style>").status_code
+        == 422
+    )
+    client.headers.pop("Authorization")
+    assert client.post(path, params={"name": "ignored.txt"}, content=b"text").status_code == 401
 
 
 def test_self_context_management_api_is_authenticated_scoped_and_versioned(client):
@@ -565,13 +602,96 @@ def test_relationship_management_versions_scopes_and_auth(client):
     private = client.get(endpoint, params={"audience": "private:alice"}).json()
     assert private["scores"]["affinity"] == 5
     assert private["changes"][0]["reason"] == payload["reason"]
+    sources = f"/api/relationship-changes/{private['changes'][0]['id']}/sources"
+    assert (
+        client.get(sources, params={"audience": "private:alice"}).json()[0]["text"]
+        == payload["reason"]
+    )
+    assert client.get(sources, params={"audience": "group:friends"}).status_code == 404
     group = client.get(endpoint, params={"audience": "group:friends"}).json()
     assert group["scores"]["affinity"] == 0 and group["changes"] == []
     assert client.put(endpoint, json=payload).status_code == 409
     assert client.put(endpoint, json=payload | {"affinity": 101}).status_code == 422
     client.headers.pop("Authorization")
     assert client.get(endpoint).status_code == 401
+    assert client.get(sources).status_code == 401
     assert client.put(endpoint, json=payload).status_code == 401
+
+
+def test_relationship_history_pages_follow_visible_records_across_new_edits_and_forgetting(client):
+    endpoint = "/api/people/qq%2Falice"
+    audience = "group:friends"
+    version = 0
+
+    def record(reason, scope):
+        nonlocal version
+        response = client.put(
+            endpoint,
+            json={
+                "expected_version": version,
+                "reason": reason,
+                "scope": [scope],
+                "familiarity": 40,
+                "affinity": 15,
+                "trust": 5,
+            },
+        )
+        response.raise_for_status()
+        item = response.json()
+        version = item["version"]
+        return item["changes"][0]
+
+    def page(**params):
+        response = client.get(endpoint, params=params)
+        response.raise_for_status()
+        return response.json()
+
+    def forget(change):
+        response = client.post(
+            f"/api/memory/{change['memory_id']}/forget",
+            json={"expected_revision": change["memory_revision"]},
+        )
+        response.raise_for_status()
+
+    hidden = record("最早的私聊理由", "private:alice")
+    public = []
+    for index in range(52):
+        if index == 30:
+            record("角色独处时的看法", "@self")
+        public.append(record(f"第 {index + 1} 次公开相处", audience))
+
+    first = page(audience=audience)
+    assert [row["id"] for row in first["changes"]] == [row["id"] for row in public[51:1:-1]]
+    cursor = first["next_before"]
+    assert cursor == public[2]["id"]
+    latest = record("刚收到的新依据", audience)
+    older = page(audience=audience, before=cursor)
+    assert [row["id"] for row in older["changes"]] == [public[1]["id"], public[0]["id"]]
+    assert older["next_before"] is None
+    assert older["scores"] == first["scores"] and older["evidence_count"] == 1
+    assert all(not change["contributes"] for change in older["changes"])
+    assert page(audience=audience)["changes"][0]["id"] == latest["id"]
+
+    forget(public[2])
+    forget(public[0])
+    older = page(audience=audience, before=cursor)
+    assert [row["id"] for row in older["changes"]] == [public[1]["id"]]
+    assert older["next_before"] is None
+    manager = {row["id"]: row for row in page(before=cursor)["changes"]}
+    assert manager[hidden["id"]]["reason"] == "最早的私聊理由"
+    assert manager[public[0]["id"]]["reason"] == "依据已失效"
+    assert page(audience="private:alice", before=cursor)["changes"][0]["id"] == hidden["id"]
+
+    forget(latest)
+    exact = page(audience=audience)
+    assert len(exact["changes"]) == 50 and exact["next_before"] is None
+    assert page(audience=audience, before="unknown")["changes"] == []
+    other = client.put(
+        "/api/people/qq%2Fbob",
+        json={"expected_version": 0, "familiarity": 1, "affinity": 0, "trust": 0, "reason": "见面"},
+    )
+    other.raise_for_status()
+    assert page(before=other.json()["changes"][0]["id"])["changes"] == []
 
 
 def test_sleep_receive_wake_and_selective_review(client, clock):

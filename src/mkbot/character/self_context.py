@@ -3,11 +3,12 @@
 from __future__ import annotations
 
 from datetime import timedelta
+from itertools import islice, zip_longest
 from typing import TYPE_CHECKING
 
 from pydantic import Field
 
-from mkbot.domain.errors import ContextInvalidated
+from mkbot.domain.errors import ContextInvalidated, NotFound
 from mkbot.domain.models import StrictModel
 from mkbot.runtime.clock import timestamp
 from mkbot.storage.database import encode
@@ -31,7 +32,14 @@ class SelfContextQuery(StrictModel):
 
 
 class SelfContextService:
-    categories = ("current_state", "experience", "perspective", "interest", "fact")
+    kinds_by_category = {
+        "current_state": ("current_state",),
+        "experience": ("experience",),
+        "perspective": ("opinion", "inference"),
+        "interest": ("preference",),
+        "fact": ("fact", "boundary"),
+    }
+    categories = tuple(kinds_by_category)
 
     def __init__(self, kernel: Kernel) -> None:
         self.k, self.db, self.clock = kernel, kernel.db, kernel.clock
@@ -39,13 +47,9 @@ class SelfContextService:
     def settings(self) -> SelfContextSettings:
         return SelfContextSettings.model_validate(self.k.config.get("self_context")["content"])
 
-    @staticmethod
-    def category(kind: str) -> str:
-        if kind in ("opinion", "inference"):
-            return "perspective"
-        if kind == "preference":
-            return "interest"
-        return kind if kind in ("current_state", "experience") else "fact"
+    @classmethod
+    def category(cls, kind: str) -> str:
+        return next((key for key, kinds in cls.kinds_by_category.items() if kind in kinds), "fact")
 
     def state(self) -> dict:
         state = self.k.lifecycle.state()
@@ -73,17 +77,26 @@ class SelfContextService:
                     "EXISTS(SELECT 1 FROM json_each(disclosure_scope) WHERE value IN ('*',?))"
                 )
                 args.append(audience)
-        with self.db.transaction() as tx:
-            rows = tx.execute(
-                "SELECT id FROM memories WHERE "
-                + " AND ".join(conditions)
-                + " ORDER BY occurred_at DESC,importance DESC,rowid DESC LIMIT 101",
-                args,
-            ).fetchall()
-            memories = [self.k.memory._row(tx, row["id"]) for row in rows]
-            return [
-                row for row in memories if audience is None or self.k.memory._usable(row, audience)
-            ]
+        sql = (
+            "SELECT id FROM memories WHERE "
+            + " AND ".join(conditions)
+            + " AND kind IN (SELECT value FROM json_each(?))"
+            + " ORDER BY occurred_at DESC,importance DESC,rowid DESC"
+        )
+        with self.db.read() as tx:
+
+            def eligible(kinds):
+                for found in tx.execute(sql, [*args, encode(kinds)]):
+                    row = self.k.memory._row(tx, found["id"], audience=audience)
+                    if audience is None or self.k.memory._usable(row, audience):
+                        yield row
+
+            # 各类按发生时间轮流提供有效记录，再使用同一个总上限。
+            streams = [eligible(kinds) for kinds in self.kinds_by_category.values()]
+            ordered = (
+                item for batch in zip_longest(*streams) for item in batch if item is not None
+            )
+            return list(islice(ordered, 101))
 
     def _valid_activity(self, activity_id: str, *, allow_stale: bool = False) -> bool:
         try:
@@ -92,15 +105,37 @@ class SelfContextService:
             return False
         return True
 
-    def _activity_item(self, row: dict) -> dict:
-        observations = self.db.rows(
-            "SELECT id,tool,result,finished_at FROM tool_calls WHERE activity_id=? "
+    @staticmethod
+    def _last_observation(tx, activity_id):
+        return tx.execute(
+            "SELECT id,tool,result,finished_at FROM tool_calls t WHERE activity_id=? "
             "AND status='succeeded' AND evidence_kind!='none' AND result IS NOT NULL "
+            "AND NOT EXISTS (SELECT 1 FROM memory_suppression WHERE source_id='tool:'||t.id) "
             "ORDER BY finished_at DESC,rowid DESC LIMIT 1",
-            (row["id"],),
-        )
+            (activity_id,),
+        ).fetchone()
+
+    def check_observation_in(self, tx, activity_id, version, audience, source_ref):
+        activity = tx.execute(
+            "SELECT 1 FROM activities WHERE id=? AND version=? AND coalesce(conversation_id,"
+            "'@self')=? AND kind NOT IN ('chat','long_term_goal','memory_consolidation') "
+            "AND origin!='maintenance'",
+            (activity_id, version, audience),
+        ).fetchone()
+        current = self._last_observation(tx, activity_id) if activity else None
+        if not current or "tool:" + current["id"] != source_ref:
+            raise NotFound("这个范围内没有该项观察")
+        try:
+            self.k.memory._assert_context(tx, activity_id)
+        except ContextInvalidated:
+            raise NotFound("这个范围内没有该项观察") from None
+
+    def _activity_item(self, row: dict, audience: str | None) -> dict:
+        stale = not self._valid_activity(row["id"])
+        with self.db.read() as tx:
+            item = self._last_observation(tx, row["id"]) if audience is None or not stale else None
         observed = []
-        for item in observations:
+        if item is not None:
             observed.append(
                 {
                     "source_ref": "tool:" + item["id"],
@@ -128,7 +163,7 @@ class SelfContextService:
             "updated_at": row["updated_at"],
             "due_at": row["due_at"],
             "unresolved_work": unresolved,
-            "context_stale": not self._valid_activity(row["id"]),
+            "context_stale": stale,
             "confirmed_observations": observed,
         }
 
@@ -161,7 +196,7 @@ class SelfContextService:
             tuple(args),
         )
         return [
-            self._activity_item(row)
+            self._activity_item(row, audience)
             for row in rows
             if self._valid_activity(row["id"], allow_stale=allow_stale)
         ]
@@ -187,7 +222,9 @@ class SelfContextService:
             if self._valid_activity(row["id"], allow_stale=True)
         ]
 
-    def _pack(self, audience: str, current: dict | None = None) -> dict:
+    def _pack(
+        self, audience: str, current: dict | None = None, *, candidates_for_prompt=None
+    ) -> dict:
         settings, memory_settings = self.settings(), self.k.memory.settings()
         result = {
             "snapshot_at": timestamp(self.clock.now()),
@@ -201,28 +238,25 @@ class SelfContextService:
         }
         if not settings.enabled:
             return result
-        groups = {key: [] for key in self.categories}
         candidates = self._memories(audience, settings.recent_days)
-        for row in candidates[:100]:
-            groups[self.category(row["kind"])].append(row)
         # 留出普通话题召回的名额和字符额度，不把每轮上下文都占成自传。
         maximum = min(settings.max_memories, max(0, memory_settings.context_max_items - 1))
         memory_cap = min(memory_settings.context_max_chars // 2, settings.max_context_chars // 2)
         used = 0
-        while any(groups.values()) and len(result["memories"]) < maximum:
-            for group in groups.values():
-                if not group or len(result["memories"]) >= maximum:
-                    continue
-                row = group.pop(0)
-                item = self.k.memory.context_item(row)
-                size = len(encode(item))
-                if used + size > memory_cap:
-                    continue
-                result["memories"].append(item)
-                if len(encode(result)) > settings.max_context_chars:
-                    result["memories"].pop()
-                    continue
-                used += size
+        for row in candidates[:100]:
+            item = self.k.memory.context_item(row)
+            if candidates_for_prompt is not None and maximum:
+                candidates_for_prompt.append(item)
+            if len(result["memories"]) >= maximum:
+                continue
+            size = len(encode(item))
+            if used + size > memory_cap:
+                continue
+            result["memories"].append(item)
+            if len(encode(result)) > settings.max_context_chars:
+                result["memories"].pop()
+                continue
+            used += size
         work = self._activities(audience, settings.recent_days, current)
         for item in work:
             if len(result["activities"]) >= settings.max_activities:
@@ -234,15 +268,21 @@ class SelfContextService:
         result["more_activities_available"] = len(work) > len(result["activities"])
         return result
 
-    def for_activity(self, activity: dict) -> dict | None:
+    def for_activity(self, activity: dict, *, candidates_for_prompt=None) -> dict | None:
         if not self.settings().enabled:
             return None
         activity = self.k.activities.get(activity["id"])
         with self.db.transaction() as tx:
             self.k.lifecycle.check_admission(tx, activity["id"])
-        result = self._pack(activity["conversation_id"] or "@self", activity)
+        result = self._pack(
+            activity["conversation_id"] or "@self",
+            activity,
+            candidates_for_prompt=candidates_for_prompt,
+        )
         references = [
-            {"id": item["id"], "revision": item["revision"]} for item in result["memories"]
+            {"id": item["id"], "revision": item["revision"]}
+            for item in result["memories"]
+            if candidates_for_prompt is None
         ]
         with self.db.transaction() as tx:
             self.k.lifecycle.check_admission(tx, activity["id"])

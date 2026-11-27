@@ -203,7 +203,10 @@ def test_version_one_database_migrates_without_dropping_existing_data(tmp_path):
     path = tmp_path / "v1.sqlite3"
     connection = sqlite3.connect(path)
     connection.executescript(SCHEMA + "PRAGMA user_version=1;")
-    connection.execute("INSERT INTO config_revisions VALUES('existing',1,'{}','2026-11-06')")
+    connection.execute(
+        "INSERT INTO config_revisions(name,revision,content,created_at) "
+        "VALUES('existing',1,'{}','2026-11-06')"
+    )
     connection.commit()
     connection.close()
     db = Database(path)

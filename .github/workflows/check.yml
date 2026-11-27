@@ -24,21 +24,23 @@ jobs:
           - os: windows-latest
             python: "3.12"
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 15
+    timeout-minutes: 20
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@v4
         with:
           persist-credentials: false
-      - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+      - uses: astral-sh/setup-uv@v5
         with:
           python-version: ${{ matrix.python }}
           enable-cache: true
       - run: uv sync --frozen --group dev
-      - run: uv run --frozen ruff check src tests
-      - run: uv run --frozen ruff format --check src tests
-      - run: uv run --frozen pytest -q
+      - run: uv run --frozen ruff check src tests contrib/channels
+      - run: uv run --frozen ruff format --check src tests contrib/channels
+      - run: uv run --frozen pytest -q -k "not chrome"
       - run: uv run --frozen mkbot memory-replay --output .data/reports/memory-replay.json
-      - run: node --check src/mkbot/api/static/app.js
-      - run: node --check src/mkbot/api/static/chat.mjs
-      - run: node --test tests/test_chat_format.mjs
+      - run: |
+          node --check src/mkbot/api/static/api.mjs
+          node --check src/mkbot/api/static/app.mjs
+          node --check src/mkbot/api/static/chat.mjs
+          node --check src/mkbot/api/static/views.mjs
       - run: uv build

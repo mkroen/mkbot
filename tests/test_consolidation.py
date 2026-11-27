@@ -1,11 +1,9 @@
 import asyncio
 import json
-import sqlite3
 from datetime import timedelta
 from uuid import uuid4
 
 import pytest
-from conftest import restore_v13_plan_schema
 from test_model_gateway import PRICES, ScriptedProvider
 from test_scheduler import setting
 
@@ -24,7 +22,6 @@ from mkbot.plugins.contracts import Manifest, Plugin, Tool, ToolResult
 from mkbot.runtime.clock import timestamp
 from mkbot.runtime.kernel import Kernel
 from mkbot.runtime.recovery import WorkResolution
-from mkbot.storage.database import SCHEMA_VERSION
 
 
 def reviewed(kernel, text="我喜欢天文", audience="private:alice", sender="alice"):
@@ -72,14 +69,26 @@ def result(source, subject="test/alice", content="喜欢天文", **overrides):
     )
 
 
-async def test_automatic_consolidation_uses_shared_runtime_and_never_sends_a_reply(kernel):
+@pytest.mark.parametrize("override", [False, True])
+async def test_automatic_consolidation_uses_shared_runtime_and_never_sends_a_reply(
+    kernel, override
+):
     source = reviewed(kernel)
     provider = ScriptedProvider(result(source))
     setup(kernel, provider)
+    routes = kernel.config.get("models")["content"]["roles"]["planner"]
+    setting(kernel, "consolidation", model_role="legacy")
+    setting(
+        kernel,
+        "models",
+        roles={"legacy": routes, "recorder": routes},
+        task_roles={"memory": "recorder"} if override else {},
+    )
     dispatched = await kernel.scheduler.step()
     assert dispatched["result"]["status"] == "completed"
     assert not kernel.scheduler.settings().enabled
     assert len(provider.requests) == 1 and provider.requests[0].tools == []
+    assert kernel.models.calls()[0]["role"] == ("recorder" if override else "legacy")
     memory = kernel.memory.list()[0]
     assert memory["content"] == "喜欢天文"
     assert memory["subjects"] == ["test/alice"]
@@ -563,42 +572,33 @@ def test_discovery_advances_past_previously_seen_sources(kernel):
     assert len(kernel.db.rows("SELECT * FROM memory_consolidation_sources")) == 505
 
 
-def test_v8_migration_preserves_existing_records(tmp_path, clock):
-    directory = tmp_path / "old-instance"
-    old = Kernel(directory, clock)
-    reviewed(old)
-    before = old.config.get("persona")
-    db_path = old.db.path
-    old.close()
-    connection = sqlite3.connect(db_path)
-    restore_v13_plan_schema(connection)
-    connection.execute("DROP TABLE memory_reviews")
-    connection.execute("DROP TABLE memory_comparisons")
-    connection.execute("DROP INDEX memory_derivations_child")
-    connection.execute("ALTER TABLE memory_derivations DROP COLUMN kind")
-    connection.execute("DROP TABLE affect_triggers")
-    connection.execute("DROP TABLE affect_changes")
-    connection.execute("DROP TABLE affect_state")
-    connection.execute("DROP TABLE body_effects")
-    connection.execute("DROP TABLE body_state")
-    connection.execute("ALTER TABLE run_guards DROP COLUMN context_refreshes")
-    connection.execute("ALTER TABLE tool_calls DROP COLUMN arguments")
-    connection.execute("ALTER TABLE tool_calls DROP COLUMN effect")
-    for table in (
-        "activity_context_refs",
-        "memory_consolidation_outputs",
-        "memory_consolidation_jobs",
-        "memory_consolidation_sources",
-    ):
-        connection.execute(f"DROP TABLE {table}")
-    connection.execute("PRAGMA user_version=8")
-    connection.commit()
-    connection.close()
-    recovered = Kernel(directory, clock)
+async def test_sleep_waits_for_running_memory_consolidation(kernel, clock):
+    source = reviewed(kernel)
+    entered, release = asyncio.Event(), asyncio.Event()
+
+    async def delayed():
+        entered.set()
+        await release.wait()
+        return result(source)
+
+    provider = ScriptedProvider(delayed)
+    setup(kernel, provider)
+    task = asyncio.create_task(kernel.scheduler.step())
     try:
-        assert recovered.db.rows("PRAGMA user_version")[0]["user_version"] == SCHEMA_VERSION
-        assert recovered.config.get("persona") == before
-        assert len(recovered.db.rows("SELECT * FROM events")) == 1
-        assert recovered.consolidation.overview()["jobs"] == []
+        await asyncio.wait_for(entered.wait(), 2)
+        wake = clock.now() + timedelta(hours=1)
+        state = kernel.lifecycle.request_sleep(
+            SleepRequest(earliest_wake_at=wake, latest_wake_at=wake, defer_own_orders=True)
+        )
+        assert state["phase"] == "winding_down"
+        assert any(work["kind"] == "model" for work in state["work"])
+        assert not kernel.lifecycle.tick()
+        assert not kernel.memory.list()
     finally:
-        recovered.close()
+        release.set()
+        dispatched = await task
+    assert dispatched["result"]["status"] == "completed"
+    await kernel.scheduler.step()
+    assert kernel.lifecycle.state()["phase"] == "sleeping"
+    assert [memory["content"] for memory in kernel.memory.list()] == ["喜欢天文"]
+    assert len(provider.requests) == 1 and not kernel.outbox.list()

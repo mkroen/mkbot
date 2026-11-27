@@ -12,6 +12,7 @@ from pydantic import Field, field_validator, model_validator
 from mkbot.domain.errors import AdmissionDenied, Conflict, ContextInvalidated, NotFound
 from mkbot.domain.models import StrictModel
 from mkbot.memory.contracts import MemoryProposal, valid_scope
+from mkbot.runtime.activities import stored_event_ids
 from mkbot.runtime.clock import timestamp
 from mkbot.runtime.lifecycle import audit
 from mkbot.storage.database import encode
@@ -20,6 +21,21 @@ if TYPE_CHECKING:
     from mkbot.runtime.kernel import Kernel
 
 AXES = ("familiarity", "affinity", "trust")
+HISTORY_PAGE_SIZE = 50
+_SUBJECT_CHANGES = (
+    "SELECT r.* FROM relationship_changes r JOIN memories m ON m.id=r.memory_id "
+    "WHERE r.subject_id=:subject AND (:audience IS NULL OR EXISTS "
+    "(SELECT 1 FROM json_each(m.use_scope) WHERE value IN ('*',:audience))) "
+)
+
+
+def _valid_evidence(memory: dict, revision: int, now: str) -> bool:
+    return (
+        memory["status"] == "active"
+        and memory["revision"] == revision
+        and memory["valid_from"] <= now
+        and (not memory["valid_until"] or memory["valid_until"] > now)
+    )
 
 
 def person_id(source: str, sender: str) -> str:
@@ -101,23 +117,17 @@ class RelationshipService:
 
     def _view(self, tx, subject: str, audience: str | None) -> dict:
         rows = tx.execute(
-            "SELECT r.*,r.rowid AS sequence FROM relationship_changes r WHERE subject_id=? "
-            "AND status='applied' ORDER BY r.rowid",
-            (subject,),
-        ).fetchall()
-        cutoff = max((r["sequence"] for r in rows if r["kind"] == "baseline"), default=0)
+            _SUBJECT_CHANGES
+            + "AND r.status='applied' AND r.rowid>=coalesce((SELECT max(rowid) FROM "
+            "relationship_changes WHERE subject_id=:subject AND kind='baseline' "
+            "AND status='applied'),0) ORDER BY r.rowid",
+            {"subject": subject, "audience": audience},
+        )
         scores, evidence = dict.fromkeys(AXES, 0.0), []
         now = timestamp(self.clock.now())
         for row in rows:
-            if row["sequence"] < cutoff:
-                continue
-            memory = self.k.memory._row(tx, row["memory_id"])
-            valid = (
-                memory["status"] == "active"
-                and memory["revision"] == row["memory_revision"]
-                and memory["valid_from"] <= now
-                and (not memory["valid_until"] or memory["valid_until"] > now)
-            )
+            memory = self.k.memory._row(tx, row["memory_id"], audience=audience)
+            valid = _valid_evidence(memory, row["memory_revision"], now)
             if not valid or (audience is not None and not self.k.memory._usable(memory, audience)):
                 continue
             for axis in AXES:
@@ -129,45 +139,53 @@ class RelationshipService:
             )
         return {"scores": scores, "evidence": evidence}
 
-    def get(self, subject: str, audience: str | None = None) -> dict:
+    def _history_page(self, tx, subject, audience, before, evidence):
+        rows = tx.execute(
+            _SUBJECT_CHANGES + "AND (:before IS NULL OR r.rowid < "
+            "(SELECT rowid FROM relationship_changes WHERE id=:before AND subject_id=:subject)) "
+            "ORDER BY r.rowid DESC",
+            {"subject": subject, "before": before, "audience": audience},
+        )
+        contributing = {item["id"]: item for item in evidence}
+        changes = []
+        now = timestamp(self.clock.now())
+        for change in rows:
+            memory = contributing.get(change["memory_id"]) or self.k.memory._row(
+                tx, change["memory_id"]
+            )
+            if audience is not None and not self.k.memory._usable(memory, audience):
+                continue
+            if len(changes) == HISTORY_PAGE_SIZE:
+                return changes, changes[-1]["id"]
+            valid = _valid_evidence(memory, change["memory_revision"], now)
+            changes.append(
+                dict(change)
+                | {
+                    "reason": memory["content"]
+                    if valid or change["status"] == "pending"
+                    else "依据已失效",
+                    "evidence_valid": valid,
+                    "contributes": memory["id"] in contributing,
+                    "use_scope": memory["use_scope"],
+                    "requested": json.loads(change["requested"]),
+                }
+            )
+        return changes, None
+
+    def get(self, subject: str, audience: str | None = None, *, before: str | None = None) -> dict:
         with self.db.transaction() as tx:
             row = tx.execute("SELECT * FROM people WHERE subject_id=?", (subject,)).fetchone()
             if not row:
                 raise NotFound("人物尚未登记")
             view = self._view(tx, subject, audience)
-            changes = []
-            now = timestamp(self.clock.now())
-            for change in tx.execute(
-                "SELECT * FROM relationship_changes WHERE subject_id=? ORDER BY rowid DESC "
-                "LIMIT 50",
-                (subject,),
-            ).fetchall():
-                memory = self.k.memory._row(tx, change["memory_id"])
-                visible = audience is None or self.k.memory._usable(memory, audience)
-                if not visible:
-                    continue
-                valid = (
-                    memory["status"] == "active"
-                    and memory["revision"] == change["memory_revision"]
-                    and memory["valid_from"] <= now
-                    and (not memory["valid_until"] or memory["valid_until"] > now)
-                )
-                changes.append(
-                    dict(change)
-                    | {
-                        "reason": memory["content"]
-                        if valid or change["status"] == "pending"
-                        else "依据已失效",
-                        "evidence_valid": valid,
-                        "contributes": any(item["id"] == memory["id"] for item in view["evidence"]),
-                        "use_scope": memory["use_scope"],
-                        "requested": json.loads(change["requested"]),
-                    }
-                )
+            changes, next_before = self._history_page(
+                tx, subject, audience, before, view["evidence"]
+            )
             return dict(row) | {
                 "scores": view["scores"],
                 "audience": audience,
                 "changes": changes,
+                "next_before": next_before,
                 "evidence_count": len(view["evidence"]),
                 "commitments": self.k.commitments.for_person_in(tx, subject, audience),
             }
@@ -183,6 +201,52 @@ class RelationshipService:
                 dict(row) | {"scores": self._view(tx, row["subject_id"], None)["scores"]}
                 for row in rows
             ]
+
+    def sources(self, change_id: str, audience: str | None = None) -> list[dict]:
+        unavailable = "这条关系依据在当前范围不可用"
+        with self.db.transaction() as tx:
+            change = tx.execute(
+                "SELECT * FROM relationship_changes WHERE id=? AND status='applied'", (change_id,)
+            ).fetchone()
+            if not change:
+                raise NotFound(unavailable)
+            memory = self.k.memory._row(tx, change["memory_id"], audience=audience)
+            if not _valid_evidence(memory, change["memory_revision"], timestamp(self.clock.now())):
+                raise NotFound(unavailable)
+            if audience is not None and not self.k.memory._usable(memory, audience):
+                raise NotFound(unavailable)
+
+            rows = tx.execute(
+                "SELECT s.* FROM memory_evidence e JOIN memory_sources s ON s.id=e.source_id "
+                "LEFT JOIN events v ON s.kind='event' AND v.id=substr(s.id,7) "
+                "WHERE e.memory_id=? AND e.role!='scope' AND s.independent AND "
+                "((s.kind='operator' AND ?='baseline') OR EXISTS (SELECT 1 FROM "
+                "relationship_triggers t WHERE t.change_id=? AND t.event_id=v.id)) "
+                "ORDER BY s.occurred_at,coalesce(v.rowid,s.rowid)",
+                (memory["id"], change["kind"], change_id),
+            )
+            visible_refs = set(memory["evidence_refs"])
+            originals = []
+            for source in rows:
+                if source["id"] not in visible_refs:
+                    continue
+                try:
+                    original = self.k.consolidation.source(source["id"])
+                except NotFound:
+                    continue
+                if not original.get("redacted"):
+                    originals.append(
+                        {
+                            "source_ref": original["source_ref"],
+                            "kind": original["kind"],
+                            "actor_id": source["actor_id"],
+                            "conversation_id": source["conversation_id"],
+                            "occurred_at": original["occurred_at"],
+                            "text": original["text"],
+                            "attachments": original.get("attachments", []),
+                        }
+                    )
+            return originals
 
     def edit(self, subject: str, edit: RelationshipEdit) -> dict:
         valid_person(subject)
@@ -259,7 +323,7 @@ class RelationshipService:
             if existing:
                 return dict(existing) | {"duplicate": True}
             triggers = []
-            for event_id in json.loads(activity["trigger_event_ids"]):
+            for event_id in stored_event_ids(self.db, activity):
                 event = tx.execute(
                     "SELECT e.*,i.status FROM events e JOIN inbox i ON i.event_id=e.id WHERE "
                     "e.id=?",
@@ -438,7 +502,9 @@ class RelationshipService:
                 values.append((scores["familiarity"] + max(0, scores["affinity"])) / 200)
             return self.settings().attention_bonus * max(values, default=0)
 
-    def context(self, activity_id: str, subjects: list[str]) -> list[dict]:
+    def context(
+        self, activity_id: str, subjects: list[str], *, candidates_for_prompt=None
+    ) -> list[dict]:
         settings = self.settings()
         with self.db.transaction() as tx:
             self.k.lifecycle.check_admission(tx, activity_id)
@@ -460,15 +526,22 @@ class RelationshipService:
                     "kind='boundary' DESC,occurred_at DESC,rowid DESC",
                     (subject,),
                 ).fetchall():
-                    memory = self.k.memory._row(tx, row[0])
+                    memory = self.k.memory._row(tx, row[0], audience=audience)
                     if (
                         self.k.memory._usable(memory, audience)
-                        and len(facts) < settings.profile_items
+                        and settings.profile_items > 0
+                        and (
+                            candidates_for_prompt is not None or len(facts) < settings.profile_items
+                        )
                     ):
                         facts.append(memory)
                 snippets = []
                 selected = {memory["id"]: memory for memory in evidence}
-                for memory in facts + evidence[-3:]:
+                for index, memory in enumerate(facts + evidence[-3:]):
+                    if candidates_for_prompt is not None:
+                        item = self.k.memory.context_item(memory)
+                        candidates_for_prompt.append((subject, item, index >= len(facts)))
+                        continue
                     if remaining <= 0:
                         break
                     item = self.k.memory.context_item(memory)

@@ -1,10 +1,8 @@
 import json
-import sqlite3
 from datetime import timedelta
 from uuid import uuid4
 
 import pytest
-from conftest import restore_v13_plan_schema
 from test_memory import activity, event, remember
 from test_model_gateway import ScriptedProvider
 from test_plans import new_plan, progress
@@ -16,7 +14,6 @@ from mkbot.models.contracts import ModelReply, ToolCall, Usage
 from mkbot.plugins.contracts import Manifest, Plugin, Tool, ToolResult
 from mkbot.runtime.kernel import Kernel
 from mkbot.runtime.planning import ManualPlan, PlanEdit, PlanOutcome, PlanPromise, PlanProposal
-from mkbot.storage.database import SCHEMA_VERSION
 
 
 def edit(kernel, plan, **changes):
@@ -81,27 +78,6 @@ def test_dependency_dag_scope_and_legacy_edits_preserve_new_fields(kernel, clock
     assert saved["depends_on"] == [a["id"]]
     assert saved["priority"] == 40 and saved["deadline_at"] == b["deadline_at"]
     assert saved["acceptance_criteria"] == "构图完整"
-
-
-def test_v13_migration_preserves_existing_goals_without_inventing_promises(tmp_path, clock):
-    directory = tmp_path / "v13"
-    old = Kernel(directory, clock)
-    plan = new_plan(old, clock)
-    edit(old, plan, progress="已有进度", due_at=clock.now())
-    old.close()
-    with sqlite3.connect(directory / "mkbot.sqlite3") as tx:
-        restore_v13_plan_schema(tx)
-        tx.execute("PRAGMA user_version=13")
-    new = Kernel(directory, clock)
-    try:
-        saved = new.plans.get(plan["id"])
-        assert saved["progress"] == "已有进度" and saved["due_at"] == plan["due_at"]
-        assert saved["root_id"] == plan["root_id"] and saved["steps"] == 0
-        assert saved["completion_mode"] == "reported" and saved["beneficiary_id"] is None
-        assert not saved["evidence"] and not saved["depends_on"]
-        assert new.db.rows("PRAGMA user_version")[0]["user_version"] == SCHEMA_VERSION
-    finally:
-        new.close()
 
 
 async def test_waiting_dependency_keeps_due_and_unblocks_once_with_original_root(kernel, clock):

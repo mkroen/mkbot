@@ -2,8 +2,10 @@ from datetime import timedelta
 
 import pytest
 
+from mkbot.channels.internal import ChatMessage
 from mkbot.domain.errors import AdmissionDenied, Conflict
 from mkbot.domain.models import ActivityRequest, InboundEvent, ReviewDecision
+from mkbot.storage.database import encode
 
 
 def event(clock, external_id="e1", conversation="private:a", sender="a", text="你好"):
@@ -26,10 +28,50 @@ def test_replayed_event_is_deduplicated_and_collision_rejected(kernel, clock):
         kernel.inbox.receive(event(clock, text="另一条内容"))
 
 
+def test_inbox_search_counts_match_rows_and_keep_page_order(kernel, clock):
+    first = kernel.inbox.receive(event(clock, "A", text="在图书馆集合"))["id"]
+    second = kernel.inbox.receive(event(clock, "B", text="图书馆入口"))["id"]
+    kernel.inbox.receive(event(clock, "C", text="去操场"))
+    page = kernel.inbox.page("auto", " 图书馆 ", 0, 1)
+    assert page["counts"] == {"all": 2, "pending": 2}
+    assert page["status"] == "pending" and page["has_more"] and page["items"][0]["id"] == second
+    assert kernel.inbox.page("pending", "图书馆", 1, 1)["items"][0]["id"] == first
+    kernel.inbox.resolve(ReviewDecision(event_ids=[second], decision="no_reply", reason="已查看"))
+    assert kernel.inbox.page("reviewed", "图书馆", 0, 1)["counts"] == {
+        "reviewed": 1,
+        "pending": 1,
+        "all": 2,
+    }
+
+
 def test_own_message_does_not_create_review_candidate(kernel, clock):
     kernel.inbox.receive(event(clock, sender="mkbot"))
     assert kernel.inbox.batches() == []
     assert kernel.inbox.list()[0]["status"] == "ignored"
+
+
+def test_batches_use_receipt_order_for_new_and_legacy_activity_sources(kernel, monkeypatch):
+    # 同一时刻，第二条的 ID 排在第一条之前。这使 UUID 排序的错误可以稳定复现。
+    keys = iter(["00000000-0000-4000-8000-000000000002", "00000000-0000-4000-8000-000000000001"])
+    monkeypatch.setattr("mkbot.runtime.inbox.uuid4", lambda: next(keys))
+    chat = kernel.chat.create()["id"]
+    first = kernel.chat.send(chat, ChatMessage(request_id="one", text="请提醒我"))["id"]
+    last = kernel.chat.send(chat, ChatMessage(request_id="two", text="取消刚才的提醒"))["id"]
+    request = ActivityRequest(
+        kind="chat", goal="合批审阅", conversation_id=chat, trigger_event_ids=[last, first, last]
+    )
+    actor = kernel.activities.create(request)["id"]
+    stored = kernel.db.rows("SELECT trigger_event_ids FROM activities WHERE id=?", (actor,))
+    assert stored[0]["trigger_event_ids"] == encode([first, last])
+    with kernel.db.transaction() as tx:
+        tx.execute(
+            "UPDATE activities SET trigger_event_ids=? WHERE id=?", (encode([last, first]), actor)
+        )
+    assert kernel.activities.get(actor)["trigger_event_ids"] == [first, last]
+    assert kernel.activities.list()[0]["trigger_event_ids"] == [first, last]
+    assert kernel.chat.snapshot(chat)["activities"][0]["trigger_event_ids"] == [first, last]
+    with pytest.raises(Conflict):
+        kernel.activities.create(request.model_copy(update={"conversation_id": "private:other"}))
 
 
 def test_batching_preserves_private_boundaries(kernel, clock):

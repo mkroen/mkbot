@@ -34,6 +34,11 @@ class MemorySettings(StrictModel):
     share_group_memories: bool = True
 
 
+class MemoryRef(StrictModel):
+    id: str
+    revision: int = Field(ge=1)
+
+
 class MemoryProposal(StrictModel):
     kind: MemoryKind
     subjects: list[str] = Field(min_length=1, max_length=20)
@@ -46,6 +51,7 @@ class MemoryProposal(StrictModel):
     valid_until: datetime | None = None
     supersedes: str | None = None
     expected_revision: int | None = Field(default=None, ge=1)
+    additional_updates: list[MemoryRef] = Field(default_factory=list)
 
     _scope = field_validator("use_scope", "disclosure_scope")(valid_scope)
 
@@ -67,6 +73,10 @@ class MemoryProposal(StrictModel):
             raise ValueError("临时近况需要有效期")
         if bool(self.supersedes) != (self.expected_revision is not None):
             raise ValueError("替代记忆时需要旧记录的版本号")
+        if self.additional_updates:
+            ids = [self.supersedes, *(item.id for item in self.additional_updates)]
+            if not self.supersedes or len(ids) != len(set(ids)):
+                raise ValueError("更正多条旧记忆时请逐一列出不同的记录及版本")
         return self
 
 
@@ -123,8 +133,3 @@ class ManualMemory(StrictModel):
         if self.kind == "current_state" and self.valid_until is None:
             raise ValueError("临时近况需要有效期")
         return self
-
-
-class MemoryRef(StrictModel):
-    id: str
-    revision: int = Field(ge=1)

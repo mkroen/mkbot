@@ -4,10 +4,17 @@ from mkbot.domain.errors import AdmissionDenied, Conflict, NotFound
 from mkbot.plugins.contracts import Manifest, Plugin, Tool, ToolResult
 from mkbot.runtime.commitment_contracts import CommitmentFollowup
 from mkbot.runtime.plan_change_contracts import PlanChangeProposal
-from mkbot.runtime.planning import PlanOutcome, PlanPromise, PlanProposal
+from mkbot.runtime.planning import PersonalSchedule, PlanOutcome, PlanPromise, PlanProposal
 
 
 def plans_plugin(plans) -> Plugin:
+    async def schedule(context, arguments):
+        try:
+            result = plans.personal.schedule(context.activity_id, context.invocation_key, arguments)
+            return ToolResult(data=result)
+        except (AdmissionDenied, Conflict, NotFound, ValueError) as exc:
+            return ToolResult(ok=False, error=str(exc))
+
     async def create(context, arguments):
         try:
             item = plans.create(
@@ -64,11 +71,12 @@ def plans_plugin(plans) -> Plugin:
         Manifest(
             id="plans",
             name="目标与计划",
-            version="0.4.0",
+            version="0.6.1",
             description="保存长期目标、明确下一步，在未来的活动中继续推进。",
             instructions="create 仅在确有必要时建立目标，已有目标不要反复重建。"
             "目标保留原会话的隐私范围。自己的内部目标只用于自己的活动；"
             "私聊约定只回到对应私聊。未给 due_at 仅记录，不自动运行。"
+            "空闲时若想继续 personal_plans 中的事，用 schedule 给原计划排期并说明理由。"
             "plan_step 活动结束时必须使用 progress 报告实际进展，"
             "并选择 continue/pause/completed/cancelled。"
             "continue 需给未来时间和具体下一步。没有实际进展时选择 pause，"
@@ -84,6 +92,8 @@ def plans_plugin(plans) -> Plugin:
             "再次 promise 会复用记录。"
             "不能仅用 create 或聊天中的一句话冒充已经登记的可跟进承诺。"
             "change 可提出改约或取消并告知，须使用本轮选入的计划和当前 version。"
+            "来信提到已有约定时，核对原目标、对象和交付时间。quoted_sources 指向本轮引用的原消息。"
+            "多项吻合且无法辨明时先问清。"
             "改约 pending 时原约定仍有效，目标暂停；送达不等于接受。"
             "接受/拒绝来自原会话明确操作或管理员带依据登记，不由你代替对方确认。"
             "文字回复若含糊，请澄清；不能自行宣称对方已经接受。"
@@ -96,6 +106,13 @@ def plans_plugin(plans) -> Plugin:
             "不要重建原成果、重复建立修改任务或代替对方提交满意反馈。",
         ),
         (
+            Tool(
+                "schedule",
+                "给 personal_plans 中的原计划排期。接回 self_paused 时用 resume_from 引用新依据。",
+                PersonalSchedule,
+                schedule,
+                effect="local",
+            ),
             Tool(
                 "follow_up",
                 "针对当前明确的修改反馈建立后续任务，沿用原预算并告知对方。",

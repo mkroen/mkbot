@@ -9,7 +9,13 @@ from uuid import uuid4
 
 from mkbot.accounting.budgets import Charge
 from mkbot.accounting.renewal_contracts import BudgetGrant, RenewalPolicy
-from mkbot.domain.errors import AdmissionDenied, Conflict, ContextInvalidated, NotFound
+from mkbot.domain.errors import (
+    AdmissionDenied,
+    BudgetExceeded,
+    Conflict,
+    ContextInvalidated,
+    NotFound,
+)
 from mkbot.models.contracts import GatewaySettings, Prices
 from mkbot.runtime.agent import ExecutionSettings
 from mkbot.runtime.clock import timestamp
@@ -121,6 +127,70 @@ class RootBudgets:
             return self.ensure_in(tx, root_id)["limits"]
         return json.loads(row[0])
 
+    def start_clock_in(self, tx, root):
+        now = self.clock.now()
+        allowance = self.ensure_in(tx, root)
+        tx.execute(
+            "INSERT OR IGNORE INTO run_guards(root_id,limits,deadline_at,started_at) "
+            "VALUES(?,?,?,?)",
+            (
+                root,
+                encode(allowance["execution_settings"]),
+                timestamp(now + timedelta(seconds=allowance["limits"]["seconds"])),
+                timestamp(now),
+            ),
+        )
+        guard = tx.execute("SELECT * FROM run_guards WHERE root_id=?", (root,)).fetchone()
+        if guard["paused_at"]:
+            waited = max(timedelta(0), now - datetime.fromisoformat(guard["paused_at"]))
+            tx.execute(
+                "UPDATE run_guards SET deadline_at=?,paused_at=NULL WHERE root_id=?",
+                (timestamp(datetime.fromisoformat(guard["deadline_at"]) + waited), root),
+            )
+        return ExecutionSettings.model_validate_json(guard["limits"])
+
+    def seconds_left_in(self, tx, root, limit):
+        deadline = tx.execute(
+            "SELECT deadline_at FROM run_guards WHERE root_id=?", (root,)
+        ).fetchone()[0]
+        remaining = (datetime.fromisoformat(deadline) - self.clock.now()).total_seconds()
+        if remaining <= 0:
+            raise BudgetExceeded(
+                "该轮活动已到持续时间上限",
+                scope="root:" + root,
+                metric="seconds",
+                limit=limit,
+                used=limit - remaining,
+                requested=0,
+            )
+        return remaining
+
+    @staticmethod
+    def count_result_in(tx, root, fingerprint, limit):
+        return tx.execute(
+            "INSERT INTO run_progress VALUES(?,?,1) ON CONFLICT(root_id,fingerprint) "
+            "DO UPDATE SET occurrences=min(occurrences+1,?) RETURNING occurrences",
+            (root, fingerprint, limit),
+        ).fetchone()[0]
+
+    def charge_step_in(self, tx, root, key, limit):
+        if tx.execute(
+            "SELECT 1 FROM run_steps WHERE root_id=? AND step_key=?", (root, key)
+        ).fetchone():
+            return
+        steps = tx.execute("SELECT steps FROM activities WHERE id=?", (root,)).fetchone()[0]
+        if steps >= limit:
+            raise BudgetExceeded(
+                "该轮活动累计执行步骤已达上限",
+                scope="root:" + root,
+                metric="steps",
+                limit=limit,
+                used=steps,
+                requested=1,
+            )
+        tx.execute("INSERT INTO run_steps VALUES(?,?)", (root, key))
+        tx.execute("UPDATE activities SET steps=steps+1 WHERE id=?", (root,))
+
     def ensure_plan_in(self, tx, plan_id, default):
         row = tx.execute(
             "SELECT p.run_limit_base,a.root_id FROM activity_plans p JOIN activities "
@@ -188,7 +258,9 @@ class RootBudgets:
 
     def _valid_context_in(self, tx, activity_id):
         try:
-            self.k.memory._assert_context(tx, activity_id, activity_versions=False)
+            self.k.memory._assert_context(
+                tx, activity_id, activity_versions=False, allow_stale_memories=True
+            )
             return True
         except ContextInvalidated:
             return False
@@ -307,6 +379,7 @@ class RootBudgets:
                 "created_at": row["created_at"],
                 "goal": root["goal"] if self._valid_context_in(tx, root_id) else "依据需核对的工作",
                 "metrics": self._usage_in(tx, root_id, limits),
+                "model_failures": self.k.models.root_failures_in(tx, root_id),
                 "members": members,
                 "executing_count": tx.execute(
                     "SELECT count(*) FROM activities WHERE root_id=? AND status='running'",
@@ -322,8 +395,13 @@ class RootBudgets:
                 "unresolved_work": [
                     dict(work)
                     for work in tx.execute(
-                        "SELECT w.id,w.activity_id,w.kind,w.status FROM work w JOIN "
-                        "activities a ON a.id=w.activity_id WHERE a.root_id=? AND "
+                        "SELECT w.id,w.activity_id,w.kind,w.status,EXISTS(SELECT 1 FROM "
+                        "tool_calls t JOIN remote_jobs j ON j.call_id=t.id WHERE t.work_id=w.id "
+                        "AND j.remote_id IS NOT NULL AND j.state='held' AND w.status='running' "
+                        "AND NOT EXISTS(SELECT 1 FROM remote_job_controls c "
+                        "WHERE c.call_id=j.call_id AND c.state='sending')) "
+                        "AS held_order FROM work w JOIN activities a ON a.id=w.activity_id "
+                        "WHERE a.root_id=? AND "
                         "w.status IN ('running','unknown')",
                         (root_id,),
                     )
@@ -387,23 +465,31 @@ class RootBudgets:
             if not row:
                 return None
             limits = json.loads(row["limits"])
-            return {
+            summary = {
                 "revision": row["revision"],
                 "metrics": self._usage_in(tx, row["root_id"], limits),
                 "shared_daily_limits_also_apply": True,
                 "renewal_requires_operator": True,
             }
+            failures = self.k.models.root_failures_in(tx, row["root_id"])
+            if failures["failed"] or failures["unknown"]:
+                summary["model_failures"] = failures
+            return summary
 
     @staticmethod
-    def _quiescent_in(tx, root_id):
+    def _quiescent_in(tx, root_id, *, grant=False):
         if (
             tx.execute(
                 "SELECT 1 FROM activities WHERE root_id=? AND status='running'", (root_id,)
             ).fetchone()
             or tx.execute(
                 "SELECT 1 FROM work w JOIN activities a ON a.id=w.activity_id WHERE "
-                "a.root_id=? AND w.status IN ('running','unknown')",
-                (root_id,),
+                "a.root_id=? AND w.status IN ('running','unknown') AND NOT (? AND "
+                "w.status='running' AND EXISTS (SELECT 1 FROM tool_calls t JOIN remote_jobs j "
+                "ON j.call_id=t.id WHERE t.work_id=w.id AND j.state='held' "
+                "AND j.remote_id IS NOT NULL AND NOT EXISTS(SELECT 1 FROM "
+                "remote_job_controls c WHERE c.call_id=j.call_id AND c.state='sending')))",
+                (root_id, grant),
             ).fetchone()
         ):
             raise AdmissionDenied("请先暂停同一根活动的执行，并核对在途或未知工作，再变更额度")
@@ -435,7 +521,7 @@ class RootBudgets:
                 raise Conflict("此工作尚未建立执行额度，请先开始执行或调整新工作的默认配置")
             if row["revision"] != request.expected_revision:
                 raise Conflict("额度版本已变化，请刷新后操作")
-            self._quiescent_in(tx, root_id)
+            self._quiescent_in(tx, root_id, grant=not grant_id)
             original = None
             if grant_id:
                 original = tx.execute(
@@ -662,8 +748,9 @@ class RootBudgets:
                 ],
             )
             tx.execute(
-                "UPDATE model_calls SET usage=?,response=CASE WHEN response IS NOT "
-                "NULL THEN json_set(response,'$.usage',json(?)) ELSE NULL END WHERE id=?",
+                "UPDATE model_calls SET usage=?,usage_source='usage_review',response=CASE "
+                "WHEN response IS NOT NULL THEN json_set(response,'$.usage',json(?)) "
+                "ELSE NULL END WHERE id=?",
                 (request.usage.model_dump_json(), request.usage.model_dump_json(), call_id),
             )
             valid = self._valid_context_in(tx, call["activity_id"])

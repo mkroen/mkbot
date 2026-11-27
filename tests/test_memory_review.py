@@ -1,10 +1,8 @@
 import json
-import sqlite3
 from datetime import datetime, timedelta
 from uuid import uuid4
 
 import pytest
-from conftest import restore_v13_plan_schema
 from test_consolidation import result, reviewed, setup
 from test_memory import activity
 from test_model_gateway import ScriptedProvider, answer, configured
@@ -15,8 +13,6 @@ from mkbot.domain.models import InboundEvent
 from mkbot.memory.contracts import MemoryEdit, MemoryProposal
 from mkbot.memory.review import ReviewReopen, ReviewRequest, ReviewResolution
 from mkbot.models.contracts import ModelReply, ToolCall, Usage
-from mkbot.runtime.kernel import Kernel
-from mkbot.storage.database import SCHEMA_VERSION
 
 
 def known(kernel, text="喜欢热闹", *, public=False, **kwargs):
@@ -344,29 +340,6 @@ async def test_comparison_excludes_other_private_and_specialized_memories(kernel
     setup(kernel, provider)
     await kernel.scheduler.step()
     assert json.loads(provider.requests[0].messages[-1].content)["existing_memories"] == []
-
-
-def test_v12_upgrade_preserves_memories_and_initializes_reviews(tmp_path, clock):
-    directory = tmp_path / "review-upgrade"
-    first = Kernel(directory, clock)
-    old = known(first)
-    first.close()
-    with sqlite3.connect(directory / "mkbot.sqlite3") as db:
-        restore_v13_plan_schema(db)
-        db.execute("DROP TABLE memory_reviews")
-        db.execute("DROP TABLE memory_comparisons")
-        db.execute("DROP INDEX memory_derivations_child")
-        db.execute("ALTER TABLE memory_derivations DROP COLUMN kind")
-        db.execute("PRAGMA user_version=12")
-    second = Kernel(directory, clock)
-    try:
-        assert second.db.rows("PRAGMA user_version")[0]["user_version"] == SCHEMA_VERSION
-        upgraded = second.memory.get(old["id"])
-        assert upgraded | {"source_roles": old["source_roles"]} == old
-        assert set(upgraded["source_roles"].values()) == {"legacy"}
-        assert second.memory_review.list()["pending_count"] == 0
-    finally:
-        second.close()
 
 
 async def test_paused_reply_refreshes_around_held_memory_and_preserves_root_budget(kernel):

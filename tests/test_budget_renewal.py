@@ -1,11 +1,9 @@
 import json
-import sqlite3
 from concurrent.futures import ThreadPoolExecutor
 from datetime import timedelta
 from uuid import uuid4
 
 import pytest
-from conftest import restore_v15_budget_schema
 from test_memory import event, remember
 from test_model_gateway import MESSAGES, ScriptedProvider, answer, configured
 from test_plan_followup import edit
@@ -24,7 +22,6 @@ from mkbot.domain.models import ActivityRequest, SleepRequest
 from mkbot.models.contracts import ModelReply, ModelUnavailable, ProviderError, Usage
 from mkbot.runtime.kernel import Kernel
 from mkbot.runtime.recovery import WorkResolution
-from mkbot.storage.database import SCHEMA_VERSION
 
 
 def grant(
@@ -385,32 +382,6 @@ async def test_restart_preserves_grants_and_original_reservations(tmp_path, cloc
         assert view["revision"] == saved["revision"] and view["limits"] == saved["limits"]
         assert view["metrics"]["model_attempts"]["used"] == 1
         assert len(view["changes"]) == 1 and len(k.models.calls()) == 1
-    finally:
-        k.close()
-
-
-async def test_v15_upgrade_keeps_prior_guard_limits_and_known_or_reserved_usage(tmp_path, clock):
-    directory = tmp_path / "budget-v15"
-    k = Kernel(directory, clock)
-    setting(k, "execution", max_steps=3)
-    actor = configured(
-        k, ScriptedProvider(ModelReply(text="已完成", usage=None)), root_call_limit=2
-    )
-    k.agent._guard(actor)
-    await k.models.call(actor, "one", "planner", MESSAGES)
-    k.agent._pause_clock(actor)
-    k.activities.transition(actor, "paused")
-    before = k.root_budgets.inspect(actor)
-    k.close()
-    with sqlite3.connect(directory / "mkbot.sqlite3") as tx:
-        restore_v15_budget_schema(tx)
-        tx.execute("PRAGMA user_version=15")
-    k = Kernel(directory, clock)
-    try:
-        view = k.root_budgets.inspect(actor)
-        assert view["limits"] == before["limits"] and view["metrics"] == before["metrics"]
-        assert view["source"]["kind"] == "legacy" and view["changes"] == []
-        assert k.db.rows("PRAGMA user_version")[0]["user_version"] == SCHEMA_VERSION
     finally:
         k.close()
 

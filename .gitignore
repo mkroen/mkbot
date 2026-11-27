@@ -1,6 +1,15 @@
 .venv/
 .cache/
 .data/
+*.backups/
+*.restores/
+*.mkbackup
+.mkbot-saving-*/
+.mkbot-restore-*/
+.mkbot-rotation-work-*/
+.mkbot-rotation/
+.mkbot-retention.json
+.mkbot-generation.json
 __pycache__/
 .pytest_cache/
 .ruff_cache/

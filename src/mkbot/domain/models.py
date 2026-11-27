@@ -60,6 +60,9 @@ class SleepRequest(StrictModel):
     earliest_wake_at: datetime
     latest_wake_at: datetime
     reason: str = Field(default="准备休息", max_length=500)
+    defer_own_orders: bool = Field(
+        default=False, description="为角色自己的自主作业申请延期到本次唤醒时间"
+    )
 
     _utc = field_validator("earliest_wake_at", "latest_wake_at")(utc)
 

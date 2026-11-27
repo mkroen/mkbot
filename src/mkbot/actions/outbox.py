@@ -3,10 +3,17 @@
 from __future__ import annotations
 
 import json
+from contextlib import contextmanager
 from typing import Any, Protocol
 from uuid import uuid4
 
-from mkbot.domain.errors import AdmissionDenied, Conflict, NotFound
+from mkbot.domain.errors import (
+    AdmissionDenied,
+    Conflict,
+    NotFound,
+    ObsoleteChatRequest,
+    StaleMemoryContext,
+)
 from mkbot.runtime.clock import timestamp
 from mkbot.runtime.lifecycle import Lifecycle, audit
 from mkbot.storage.database import encode
@@ -24,7 +31,8 @@ class Outbox:
     def __init__(self, lifecycle: Lifecycle, *, max_attempts: int = 3) -> None:
         self.lifecycle, self.db, self.clock = lifecycle, lifecycle.db, lifecycle.clock
         self.max_attempts = max_attempts
-        self.context_validator = None
+        self.validate_in = None
+        self.on_stale_drafts = None
         self.context_provider = None
         self.on_sent = None
         self.before_send = None
@@ -50,10 +58,12 @@ class Outbox:
         *,
         activity_id: str | None = None,
     ) -> dict:
-        refs = self.context_provider(activity_id) if activity_id and self.context_provider else []
-        if activity_id and self.context_validator:
-            self.context_validator(activity_id, refs)
         with self.db.transaction() as tx:
+            refs = (
+                self.context_provider(activity_id) if activity_id and self.context_provider else []
+            )
+            if activity_id and self.validate_in:
+                self.validate_in(tx, activity_id, refs)
             delivery_id = self._enqueue_in(
                 tx, action_key, conversation_id, payload, activity_id, refs
             )
@@ -114,15 +124,34 @@ class Outbox:
             for row in self.db.rows("SELECT id FROM deliveries ORDER BY created_at DESC LIMIT 200")
         ]
 
-    def claim(self, delivery_id: str) -> dict:
+    @contextmanager
+    def _checked_delivery(self, delivery_id: str):
+        try:
+            with self.db.transaction() as tx:
+                row = tx.execute("SELECT * FROM deliveries WHERE id=?", (delivery_id,)).fetchone()
+                if not row:
+                    raise NotFound("投递不存在")
+                if (
+                    row["activity_id"]
+                    and self.validate_in
+                    and row["status"] in ("pending", "failed", "cancelled")
+                ):
+                    self.validate_in(tx, row["activity_id"], json.loads(row["memory_refs"]))
+                yield tx, row
+        except (StaleMemoryContext, ObsoleteChatRequest) as exc:
+            if self.on_stale_drafts:
+                with self.db.transaction() as tx:
+                    draft = tx.execute(
+                        "SELECT activity_id FROM deliveries WHERE id=? AND status='pending'",
+                        (delivery_id,),
+                    ).fetchone()
+                    if draft:
+                        self.on_stale_drafts(tx, draft[0], str(exc))
+            raise
+
+    def claim(self, delivery_id: str, *, on_claim=None) -> dict:
         now, work_id = timestamp(self.clock.now()), str(uuid4())
-        snapshot = self.get(delivery_id)
-        if snapshot["activity_id"] and self.context_validator:
-            self.context_validator(snapshot["activity_id"], snapshot["memory_refs"])
-        with self.db.transaction() as tx:
-            row = tx.execute("SELECT * FROM deliveries WHERE id=?", (delivery_id,)).fetchone()
-            if not row:
-                raise NotFound("投递不存在")
+        with self._checked_delivery(delivery_id) as (tx, row):
             self._check_audience(tx, row["activity_id"], row["conversation_id"])
             state = tx.execute("SELECT * FROM characters WHERE id='main'").fetchone()
             if state["paused"] or state["phase"] == "sleeping":
@@ -143,10 +172,19 @@ class Outbox:
                 (work_id, now, delivery_id),
             )
             audit(tx, "delivery.claimed", delivery_id, {"work_id": work_id}, now)
+            if on_claim:
+                on_claim(tx, row, work_id)
         return self.get(delivery_id)
 
     def settle(
-        self, delivery_id: str, status: str, *, receipt: dict | None = None, error: str = ""
+        self,
+        delivery_id: str,
+        status: str,
+        *,
+        receipt: dict | None = None,
+        error: str = "",
+        expected_work: str | None = None,
+        origin: str | None = None,
     ) -> dict:
         if status not in ("sent", "failed", "unknown"):
             raise ValueError("不允许的投递结果")
@@ -157,6 +195,8 @@ class Outbox:
             row = tx.execute("SELECT * FROM deliveries WHERE id=?", (delivery_id,)).fetchone()
             if not row:
                 raise NotFound("投递不存在")
+            if expected_work is not None and row["work_id"] != expected_work:
+                raise Conflict("回执不属于当前发送尝试")
             if row["status"] not in ("sending", "unknown"):
                 if row["status"] == status and row["receipt"] == (
                     encode(receipt) if receipt else None
@@ -181,7 +221,10 @@ class Outbox:
                 "UPDATE work SET status=?,detail=?,finished_at=? WHERE id=?",
                 (work_status, error, now, row["work_id"]),
             )
-            audit(tx, "delivery.settled", delivery_id, {"status": status}, now)
+            detail = {"status": status}
+            if origin:
+                detail["origin"] = origin
+            audit(tx, "delivery.settled", delivery_id, detail, now)
             self.lifecycle.try_sleep(tx)
         if status == "sent" and row["activity_id"] and self.on_sent:
             # 回执已确定；记忆规则变更不能撤回平台已确认的发送。
@@ -194,9 +237,8 @@ class Outbox:
         return self.get(delivery_id)
 
     def retry(self, delivery_id: str) -> None:
-        with self.db.transaction() as tx:
+        with self._checked_delivery(delivery_id) as (tx, row):
             self.lifecycle.check_admission(tx)
-            row = tx.execute("SELECT * FROM deliveries WHERE id=?", (delivery_id,)).fetchone()
             if not row or row["status"] != "failed" or row["attempts"] >= self.max_attempts:
                 raise AdmissionDenied("只能重试已确认失败且未超过上限的投递")
             tx.execute("UPDATE deliveries SET status='pending' WHERE id=?", (delivery_id,))
@@ -204,12 +246,8 @@ class Outbox:
 
     def deliver_local(self, delivery_id: str) -> dict:
         """内部会话的可见消息与回执在同一事务提交，不产生远端未知副作用。"""
-        snapshot = self.get(delivery_id)
-        if snapshot["activity_id"] and self.context_validator:
-            self.context_validator(snapshot["activity_id"], snapshot["memory_refs"])
         now = timestamp(self.clock.now())
-        with self.db.transaction() as tx:
-            row = tx.execute("SELECT * FROM deliveries WHERE id=?", (delivery_id,)).fetchone()
+        with self._checked_delivery(delivery_id) as (tx, row):
             if not tx.execute(
                 "SELECT 1 FROM chat_conversations WHERE id=?", (row["conversation_id"],)
             ).fetchone():

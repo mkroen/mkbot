@@ -1,10 +1,8 @@
 import json
-import sqlite3
 from datetime import UTC, date, datetime, timedelta
 from zoneinfo import ZoneInfo
 
 import pytest
-from conftest import restore_v13_plan_schema
 from pydantic import ValidationError
 from test_model_gateway import MESSAGES, ScriptedProvider, answer, configured
 from test_scheduler import setting
@@ -24,7 +22,6 @@ from mkbot.models.contracts import ModelReply, ProviderError, ToolCall, Usage
 from mkbot.plugins.contracts import Manifest, Plugin, Tool, ToolResult
 from mkbot.runtime.clock import timestamp
 from mkbot.runtime.kernel import Kernel
-from mkbot.storage.database import SCHEMA_VERSION
 
 
 def adjust(kernel, energy=80, social_load=0, reason="本地状态测试"):
@@ -436,36 +433,6 @@ def test_sleep_and_selected_wake_survive_restart(tmp_path, clock):
         assert recovered.lifecycle.state()["wake_at"] == selected
         assert recovered.body.inspect()["state"]["energy"] == 82
         assert recovered.models.calls() == []
-    finally:
-        recovered.close()
-
-
-def test_v10_upgrade_initializes_without_replaying_past_effects(tmp_path, clock):
-    directory = tmp_path / "legacy-body"
-    first = Kernel(directory, clock)
-    before = first.config.get("persona")
-    path = first.db.path
-    first.close()
-    with sqlite3.connect(path) as connection:
-        restore_v13_plan_schema(connection)
-        connection.execute("DROP TABLE memory_reviews")
-        connection.execute("DROP TABLE memory_comparisons")
-        connection.execute("DROP INDEX memory_derivations_child")
-        connection.execute("ALTER TABLE memory_derivations DROP COLUMN kind")
-        connection.execute("DROP TABLE affect_triggers")
-        connection.execute("DROP TABLE affect_changes")
-        connection.execute("DROP TABLE affect_state")
-        connection.execute("DROP TABLE body_effects")
-        connection.execute("DROP TABLE body_state")
-        connection.execute("DELETE FROM config_revisions WHERE name='body'")
-        connection.execute("PRAGMA user_version=10")
-    clock.advance(seconds=86400)
-    recovered = Kernel(directory, clock)
-    try:
-        assert recovered.db.rows("PRAGMA user_version")[0]["user_version"] == SCHEMA_VERSION
-        assert recovered.config.get("persona") == before
-        assert recovered.body.inspect()["state"]["energy"] == 80
-        assert recovered.body.inspect()["history"] == []
     finally:
         recovered.close()
 

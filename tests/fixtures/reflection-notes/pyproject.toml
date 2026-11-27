@@ -1,0 +1,15 @@
+[build-system]
+requires = ["hatchling>=1.26"]
+build-backend = "hatchling.build"
+
+[project]
+name = "mkbot-test-reflection"
+version = "1.0"
+description = "Finite proofreading fixture for mkbot's plugin execution tests"
+requires-python = ">=3.12"
+
+[project.entry-points."mkbot.plugins"]
+reflectionnotes = "reflectionnotes:build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["reflectionnotes"]

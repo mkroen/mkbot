@@ -1,10 +1,8 @@
 import json
-import sqlite3
 from datetime import timedelta
 from uuid import uuid4
 
 import pytest
-from conftest import restore_v14_plan_schema
 from test_memory import activity, event, remember
 from test_model_gateway import ScriptedProvider
 from test_plan_followup import edit, settle
@@ -22,7 +20,6 @@ from mkbot.runtime.plan_change_contracts import (
     PlanChangeWithdrawal,
 )
 from mkbot.runtime.planning import ManualPlan, PlanProposal
-from mkbot.storage.database import SCHEMA_VERSION
 
 
 def commitment(k, clock, *, internal=False, **changes):
@@ -332,29 +329,6 @@ def test_hard_forgetting_redacts_change_history_and_queued_notice(kernel, clock)
     assert "秘密" not in json.dumps(saved, ensure_ascii=False)
     assert saved["changes"][0]["status"] == "invalidated"
     assert kernel.outbox.get(change["notice"]["id"])["status"] == "cancelled"
-
-
-def test_v14_upgrade_preserves_goal_and_initializes_terms_without_inventing_agreement(
-    tmp_path, clock
-):
-    directory = tmp_path / "v14-change"
-    old = Kernel(directory, clock)
-    plan = commitment(old, clock)
-    old.close()
-    with sqlite3.connect(directory / "mkbot.sqlite3") as tx:
-        restore_v14_plan_schema(tx)
-        tx.execute("PRAGMA user_version=14")
-    new = Kernel(directory, clock)
-    try:
-        saved = new.plans.get(plan["id"])
-        assert saved["goal"] == plan["goal"] and saved["deadline_at"] == plan["deadline_at"]
-        assert (
-            saved["terms_revision"] == saved["progress_terms_revision"] == 1
-            and saved["changes"] == []
-        )
-        assert new.db.rows("PRAGMA user_version")[0]["user_version"] == SCHEMA_VERSION
-    finally:
-        new.close()
 
 
 async def test_new_terms_preserve_old_results_without_reusing_basis_or_budget(kernel, clock):

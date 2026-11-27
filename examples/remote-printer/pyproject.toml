@@ -1,0 +1,12 @@
+[build-system]
+requires = ["hatchling>=1.26"]
+build-backend = "hatchling.build"
+
+[project]
+name = "mkbot-example-printer"
+version = "1.2.0"
+requires-python = ">=3.12"
+dependencies = ["mkbot>=0.1.0a3", "httpx>=0.27,<1"]
+
+[project.entry-points."mkbot.plugins"]
+printjob = "mkbot_example_printer:build"

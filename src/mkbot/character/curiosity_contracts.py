@@ -42,6 +42,22 @@ class ManualQuestion(QuestionProposal):
     conversation_id: str | None = Field(default=None, min_length=1, max_length=200)
 
 
+class CharacterQuestion(QuestionProposal):
+    initial_perspective: str | None = Field(
+        default=None,
+        min_length=1,
+        max_length=1500,
+        description="待核实的初步判断，可留空。在 source_refs 引用本轮原始资料阅读回执。",
+    )
+
+    @field_validator("initial_perspective")
+    @classmethod
+    def strip_perspective(cls, value):
+        if value is not None and not value.strip():
+            raise ValueError("初步观点不能为空白")
+        return value.strip() if value else value
+
+
 class QuestionPursuit(StrictModel):
     question_id: str = Field(min_length=1, max_length=100)
     expected_revision: int = Field(ge=1)
@@ -58,6 +74,10 @@ class LearningRecord(StrictModel):
     kind: Literal["finding", "perspective", "practice", "unresolved"]
     statement: str = Field(min_length=1, max_length=3000)
     source_refs: list[str] = Field(default_factory=list, max_length=10)
+    revises_perspective: MemoryRef | None = Field(
+        default=None,
+        description="新读到的原始资料改变了同一问题的阶段性观点时，填写旧观点的 id 和 revision。",
+    )
     resolves_question: bool = False
     next_step: str = Field(default="", max_length=1500)
     due_at: datetime | None = None
@@ -72,6 +92,8 @@ class LearningRecord(StrictModel):
             raise ValueError("请说明实际收获或尚未解决的原因")
         if self.kind != "unresolved" and not self.source_refs:
             raise ValueError("收获需要实际读到的资料或成功观察，问题本身不是答案来源")
+        if self.revises_perspective and (self.kind == "practice" or not self.source_refs):
+            raise ValueError("修正观点时请引用新读到的原始资料，登记新的发现、观点或尚无定论")
         if self.kind == "unresolved" and (self.resolves_question or self.due_at):
             raise ValueError("尚无结论时保留问题并暂停，等待新信息再安排")
         if self.resolves_question and (self.next_step or self.due_at):

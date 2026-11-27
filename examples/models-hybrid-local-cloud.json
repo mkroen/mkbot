@@ -1,0 +1,76 @@
+{
+  "providers": {
+    "local_vllm": {
+      "base_url": "http://127.0.0.1:8000/v1",
+      "protocol": "openai_chat",
+      "api_key_env": null,
+      "token_limit_field": "max_tokens"
+    },
+    "google_gemini": {
+      "base_url": "https://generativelanguage.googleapis.com/v1beta",
+      "protocol": "google_gemini",
+      "api_key_env": "GEMINI_API_KEY",
+      "proxy_url": "http://127.0.0.1:7897"
+    },
+    "openai_cloud": {
+      "base_url": "https://api.openai.com/v1",
+      "protocol": "openai_chat",
+      "api_key_env": "OPENAI_API_KEY",
+      "token_limit_field": "max_completion_tokens",
+      "proxy_url": "http://127.0.0.1:7897"
+    }
+  },
+  "task_roles": {
+    "chat": "local_fast",
+    "idle": "local_fast",
+    "memory": "local_fast",
+    "outreach": "local_fast",
+    "plan": "cloud_strong",
+    "vision": "cloud_strong"
+  },
+  "roles": {
+    "local_fast": [
+      {
+        "provider": "local_vllm",
+        "model": "Qwen/Qwen2.5-32B-Instruct-AWQ",
+        "supports_images": false,
+        "stream": true,
+        "parameters": {
+          "temperature": 0.7
+        }
+      }
+    ],
+    "cloud_strong": [
+      {
+        "provider": "google_gemini",
+        "model": "gemini-2.5-pro",
+        "supports_images": true,
+        "supports_audio": true,
+        "stream": true,
+        "prices": {
+          "input_usd_per_million": "1.25",
+          "cached_input_usd_per_million": "0.31",
+          "output_usd_per_million": "10.0"
+        }
+      },
+      {
+        "provider": "openai_cloud",
+        "model": "gpt-4o",
+        "supports_images": true,
+        "stream": true,
+        "prices": {
+          "input_usd_per_million": "2.5",
+          "cached_input_usd_per_million": "1.25",
+          "output_usd_per_million": "10.0"
+        }
+      }
+    ]
+  },
+  "embedding": {
+    "provider": "local_vllm",
+    "model": "BAAI/bge-m3"
+  },
+  "local_media_fallback": true,
+  "daily_limit_micro_usd": 2000000,
+  "autonomous_daily_call_limit": 200
+}

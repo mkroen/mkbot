@@ -1,0 +1,61 @@
+{
+  "providers": {
+    "primary": {
+      "base_url": "https://your-provider.example/v1",
+      "api_key_env": "MKBOT_MODEL_KEY",
+      "token_limit_field": "max_completion_tokens"
+    }
+  },
+  "task_roles": {
+    "chat": "quick",
+    "idle": "planner",
+    "plan": "planner",
+    "outreach": "quick",
+    "memory": "planner",
+    "perception": "planner",
+    "vision": "planner"
+  },
+  "roles": {
+    "quick": [
+      {
+        "provider": "primary",
+        "model": "gpt-6-luna",
+        "supports_images": true,
+        "supports_audio": false,
+        "supports_audio_output": false,
+        "parameters": {
+          "reasoning_effort": "low"
+        },
+        "prices": {
+          "input_usd_per_million": "0.1",
+          "cached_input_usd_per_million": "0.01",
+          "output_usd_per_million": "0.5"
+        }
+      }
+    ],
+    "planner": [
+      {
+        "provider": "primary",
+        "model": "gpt-6.2-sol",
+        "supports_images": true,
+        "supports_audio": false,
+        "supports_audio_output": false,
+        "parameters": {
+          "reasoning_effort": "low"
+        },
+        "prices": {
+          "input_usd_per_million": "2",
+          "cached_input_usd_per_million": "0.1",
+          "output_usd_per_million": "10"
+        }
+      }
+    ]
+  },
+  "local_media_fallback": true,
+  "root_call_limit": 12,
+  "root_limit_micro_usd": 550000,
+  "daily_limit_micro_usd": 1000000,
+  "autonomous_daily_call_limit": 14,
+  "autonomous_daily_limit_micro_usd": 800000,
+  "max_attempts": 1
+}

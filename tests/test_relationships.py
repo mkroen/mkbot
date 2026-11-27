@@ -8,9 +8,9 @@ from test_model_gateway import ScriptedProvider
 from test_scheduler import choice, enable, receive, setting
 
 from mkbot.character.relationships import RelationshipChange, RelationshipEdit
-from mkbot.domain.errors import AdmissionDenied, Conflict, ContextInvalidated
+from mkbot.domain.errors import AdmissionDenied, Conflict, ContextInvalidated, NotFound
 from mkbot.domain.models import SleepRequest
-from mkbot.memory.contracts import ManualMemory, MemoryProposal
+from mkbot.memory.contracts import ManualMemory, MemoryEdit, MemoryProposal
 from mkbot.models.contracts import ModelReply, ToolCall, Usage
 from mkbot.runtime.kernel import Kernel
 
@@ -114,6 +114,87 @@ async def test_global_attention_and_scoped_profile_do_not_expose_private_reasons
     assert "秘密" not in json.dumps(public_context, ensure_ascii=False)
     assert "家事" not in json.dumps(public_context, ensure_ascii=False)
     assert kernel.relationships.attention([{"source": "test", "sender": "alice"}]) > 0
+
+
+async def test_older_public_reason_survives_a_long_private_conversation(kernel, clock):
+    subject, group = "test/alice", "group:exhibition"
+    original = baseline(kernel, subject, ["*"])["changes"][0]
+    for index in range(51):
+        await interact(kernel, clock, reason=f"只在私聊讨论第 {index + 1} 篇手稿", affinity=1)
+
+    public = kernel.relationships.get(subject, group)
+    assert public["scores"] == {"familiarity": 50, "affinity": 20, "trust": 10}
+    assert public["evidence_count"] == 1 and public["changes"] == [original]
+    assert public["next_before"] is None
+    context = kernel.relationships.context(activity(kernel, group), [subject])[0]
+    assert context["scores"] == public["scores"]
+    assert original["memory_id"] in {item["id"] for item in context["profile_and_reasons"]}
+    assert "只在私聊" not in json.dumps([public, context], ensure_ascii=False)
+
+    private = kernel.relationships.get(subject, "private:alice")
+    assert len(private["changes"]) == 50
+    assert private["changes"][0]["reason"] == "只在私聊讨论第 51 篇手稿"
+    older = kernel.relationships.get(subject, "private:alice", before=private["next_before"])
+    assert [row["reason"] for row in older["changes"]] == [
+        "只在私聊讨论第 1 篇手稿",
+        original["reason"],
+    ]
+    assert older["next_before"] is None
+    assert kernel.relationships.sources(original["id"], group)[0]["kind"] == "operator"
+    delta = private["changes"][0]["id"]
+    assert kernel.relationships.sources(delta, "private:alice")[0]["text"] == "听你说说今天的事"
+    with pytest.raises(NotFound):
+        kernel.relationships.sources(delta, group)
+
+
+async def test_relationship_sources_identify_only_this_participants_originals(kernel, clock):
+    group = "group:books"
+    reply = ModelReply(
+        tool_calls=[reflection(reason="她两次帮忙核对样书"), *choice().tool_calls],
+        usage=Usage(input_tokens=10, output_tokens=5),
+    )
+    enable(kernel, ScriptedProvider(reply), debounce_seconds=0, conversation_cooldown_seconds=0)
+    first = receive(kernel, "我数了第一箱，有十本。", group, conversation_kind="group")
+    receive(kernel, "我去倒茶。", group, sender="bob", conversation_kind="group")
+    second = receive(kernel, "第二箱也有十本。", group, conversation_kind="group")
+    clock.advance(seconds=1)
+    await kernel.scheduler.step()
+    change = kernel.relationships.get("test/alice", group)["changes"][0]
+    assert change["reason"] == "她两次帮忙核对样书"
+    originals = kernel.relationships.sources(change["id"], group)
+    assert [item["source_ref"] for item in originals] == ["event:" + first, "event:" + second]
+    assert [item["text"] for item in originals] == ["我数了第一箱，有十本。", "第二箱也有十本。"]
+    assert {(item["actor_id"], item["conversation_id"]) for item in originals} == {
+        ("test/alice", group)
+    }
+    kernel.memory.forget(change["memory_id"], change["memory_revision"])
+    with pytest.raises(NotFound):
+        kernel.relationships.sources(change["id"], group)
+    with pytest.raises(NotFound):
+        kernel.relationships.sources(change["id"])
+
+
+def test_wider_revised_judgment_does_not_open_the_private_original(kernel):
+    change = baseline(kernel, scope=["private:alice"])["changes"][0]
+    assert (
+        kernel.relationships.sources(change["id"], "private:alice")[0]["text"] == change["reason"]
+    )
+    kernel.memory.revise(
+        change["memory_id"],
+        MemoryEdit(
+            expected_revision=change["memory_revision"],
+            content="可公开的简短说明",
+            use_scope=["*"],
+            disclosure_scope=["*"],
+            allow_wider_sharing=True,
+        ),
+    )
+    public = kernel.relationships.get("test/alice", "group:books")
+    assert public["changes"][0]["reason"] == "依据已失效" and public["evidence_count"] == 0
+    with pytest.raises(NotFound):
+        kernel.relationships.sources(change["id"], "group:books")
+    with pytest.raises(NotFound):
+        kernel.relationships.sources(change["id"])
 
 
 async def test_forgetting_relation_evidence_removes_scores_and_invalidates_consumers(kernel, clock):
@@ -237,12 +318,19 @@ def test_attention_bonus_is_bounded_and_does_not_starve_unknown_people(kernel, c
             expected_version=0, familiarity=100, affinity=100, trust=100, reason="测试熟人"
         ),
     )
-    receive(kernel, "陌生人的较早请求", conversation="private:bob")
+    receive(kernel, "陌生人的较早请求", conversation="private:bob", sender="bob")
     clock.advance(seconds=901)
     receive(kernel, "熟人的表情", conversation="private:alice")
-    assert kernel.scheduler._candidates()[0]["conversation_id"] == "private:bob"
+    older, familiar = kernel.scheduler._candidates()
+    assert older["conversation_id"] == "private:bob" and older["relationship_bonus"] == 0
+    assert familiar["conversation_id"] == "private:alice" and familiar["relationship_bonus"] > 0
     receive(
-        kernel, "明确找角色", conversation="group:new", conversation_kind="group", directed=True
+        kernel,
+        "明确找角色",
+        conversation="group:new",
+        sender="new",
+        conversation_kind="group",
+        directed=True,
     )
     assert kernel.scheduler._candidates()[0]["conversation_id"] == "group:new"
     for row in kernel.scheduler._candidates():

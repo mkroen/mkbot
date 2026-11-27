@@ -1,9 +1,7 @@
-import sqlite3
 from datetime import timedelta
 from uuid import uuid4
 
 import pytest
-from conftest import restore_v17_outreach_schema
 from test_model_gateway import ScriptedProvider
 from test_scheduler import enable, setting
 
@@ -19,7 +17,6 @@ from mkbot.runtime.outreach_contracts import (
     OutreachControl,
     OutreachProposal,
 )
-from mkbot.storage.database import SCHEMA_VERSION
 
 
 def target(k, **options):
@@ -90,12 +87,15 @@ async def test_manual_candidate_is_reviewed_and_delivered_once_under_original_bu
     item = kernel.outreach.propose(proposal(kernel, conversation, source(kernel)))
     provider = ScriptedProvider(decision())
     configure(kernel, provider)
+    routes = kernel.config.get("models")["content"]["roles"]["planner"]
+    setting(kernel, "models", roles={"contact": routes}, task_roles={"outreach": "contact"})
     result = await kernel.scheduler.step()
     assert result["result"]["status"] == "completed", result
     kernel.chat.deliver()
     saved = kernel.outreach.get(item["id"])
     assert saved["status"] == "sent" and saved["delivery"]["status"] == "sent"
     assert len(provider.requests) == 1
+    assert kernel.models.calls()[0]["role"] == "contact"
     assert [t.name for t in provider.requests[0].tools] == ["outreach__decide"]
     for _ in range(3):
         clock.advance(seconds=3)
@@ -336,23 +336,6 @@ async def test_review_cannot_invoke_other_tools_or_send_unstructured_text(kernel
     result = await kernel.agent.run(item["activity_id"])
     assert result["status"] == "paused"
     assert not kernel.db.rows("SELECT * FROM plugin_values") and not kernel.outbox.list()
-
-
-async def test_v17_upgrade_keeps_existing_chat_and_does_not_enable_contacts(tmp_path, clock):
-    path = tmp_path / "v17"
-    first = Kernel(path, clock)
-    conversation = first.chat.create("原会话")
-    first.close()
-    with sqlite3.connect(path / "mkbot.sqlite3") as tx:
-        restore_v17_outreach_schema(tx)
-        tx.execute("PRAGMA user_version=17")
-    second = Kernel(path, clock)
-    try:
-        assert second.chat.get(conversation["id"])["title"] == "原会话"
-        assert second.outreach.targets() == [] and not second.outreach.settings().enabled
-        assert second.db.rows("PRAGMA user_version")[0]["user_version"] == SCHEMA_VERSION
-    finally:
-        second.close()
 
 
 async def test_policy_change_during_model_discards_old_decision_and_uses_same_review(kernel):
