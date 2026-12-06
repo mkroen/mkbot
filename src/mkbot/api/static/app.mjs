@@ -73,61 +73,55 @@ async function enterApp() {
   statusTimer = setInterval(refreshStatus, 8000);
 }
 
+const ADMIN_STORAGE_KEY = "mkbot_admin_password";
+
+function savedAdminKey() {
+  return getToken() || localStorage.getItem(ADMIN_STORAGE_KEY) || "";
+}
+
+function clearAdminKey() {
+  setToken("");
+  localStorage.removeItem(ADMIN_STORAGE_KEY);
+}
+
 loginForm.addEventListener("submit", async (e) => {
   e.preventDefault();
   const val = tokenInput.value.trim();
   if (!val) return;
+  setToken(val);
   try {
-    const adminRes = await fetch("/api/status", {
-      headers: { Authorization: `Bearer ${val}` },
-    });
-    if (adminRes.ok) {
-      setToken(val);
-      await enterApp();
-      tokenInput.value = "";
-      return;
-    }
-    const watchRes = await fetch("/api/live?limit=5", {
-      headers: { Authorization: `Bearer ${val}` },
-    });
-    if (watchRes.ok) {
-      localStorage.setItem("mkbot_watch_password", val);
-      setToken(val);
-      window.location.replace("/live");
-      return;
-    }
-    setToken("");
-    showAuth("管理令牌或围观密码无效");
+    await enterApp();
+    localStorage.setItem(ADMIN_STORAGE_KEY, val);
+    tokenInput.value = "";
   } catch (err) {
-    setToken("");
-    showAuth(err.message || "验证失败");
+    clearAdminKey();
+    showAuth(err.message || "密码验证失败");
   }
 });
 
 logoutBtn.addEventListener("click", () => {
-  setToken("");
+  clearAdminKey();
   clearBlobCache();
   showAuth();
-  toast("已退出当前令牌");
+  toast("已退出登录");
 });
 
 window.addEventListener("hashchange", () => {
-  if (window.location.hash === "#watch") {
-    window.location.replace("/live");
-    return;
-  }
   if (!appShell.classList.contains("hidden")) mountCurrentRoute();
 });
 
 window.addEventListener("mkbot:unauthorized", () => {
-  setToken("");
-  showAuth("令牌无效或已失效，请重新输入");
+  clearAdminKey();
+  showAuth("密码无效或已更改，请重新输入");
 });
 
-if (window.location.hash === "#watch") {
-  window.location.replace("/live");
-} else if (getToken()) {
-  enterApp().catch(() => showAuth());
+const initial = savedAdminKey();
+if (initial) {
+  setToken(initial);
+  enterApp().catch(() => {
+    clearAdminKey();
+    showAuth();
+  });
 } else {
   showAuth();
 }

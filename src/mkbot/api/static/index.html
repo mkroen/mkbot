@@ -4,20 +4,20 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>mkbot · 管理工作台</title>
-  <link rel="stylesheet" href="/static/style.css?v=2">
+  <link rel="stylesheet" href="/static/style.css?v=3">
 </head>
 <body>
   <div id="auth-gate" class="auth-gate">
     <form id="login-form" class="auth-card">
-      <div class="brand-badge">mkbot · 管理后台</div>
-      <h1>登录自主角色工作台</h1>
-      <p class="muted">完整管理后台需输入实例目录 <code>.data/admin-token</code> 中的管理令牌；如仅需只读围观，请直接访问 <code>/live</code>。</p>
+      <div class="brand-badge">mkbot · 管理工作台</div>
+      <h1>登录管理工作台</h1>
+      <p class="muted">输入访问密码进入完整管理后台（私聊、生活动态、记忆、渠道与设置）。</p>
       <label class="field">
-        <span>管理令牌（或输入围观密码自动跳至 /live）</span>
-        <input id="token-input" type="password" autocomplete="current-password" placeholder="粘贴 admin-token" required>
+        <span>访问密码</span>
+        <input id="token-input" type="password" autocomplete="current-password" placeholder="请输入密码" required>
       </label>
       <button type="submit" class="btn btn-primary btn-full">进入管理工作台</button>
-      <p class="small-muted"><a href="/live" class="watch-ext-link">仅只读围观？打开 /live 实时观察页 →</a></p>
+      <p class="small-muted"><a href="/live" class="watch-ext-link">前往只读实时围观页 (/live) →</a></p>
       <p id="auth-error" class="error-text hidden"></p>
     </form>
   </div>
@@ -64,6 +64,6 @@
   </div>
 
   <div id="toast-root" class="toast-root" aria-live="polite"></div>
-  <script type="module" src="/static/app.mjs?v=2"></script>
+  <script type="module" src="/static/app.mjs?v=3"></script>
 </body>
 </html>

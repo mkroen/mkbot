@@ -179,13 +179,19 @@ def create_app(
     *,
     clock: Clock | None = None,
     channel_adapters=None,
+    admin_password: str | None = None,
     watch_password: str | None = None,
 ) -> FastAPI:
     adapters = tuple(installed_adapters() if channel_adapters is None else channel_adapters)
+    resolved_admin_password = (
+        admin_password
+        if admin_password is not None
+        else (os.environ.get("MKBOT_ADMIN_PASSWORD") or "").strip() or None
+    )
     resolved_watch_password = (
         watch_password
         if watch_password is not None
-        else (os.environ.get("MKBOT_WATCH_PASSWORD") or "").strip() or None
+        else (os.environ.get("MKBOT_WATCH_PASSWORD") or "").strip() or resolved_admin_password
     )
 
     def validate(name, content):
@@ -216,8 +222,14 @@ def create_app(
     async def authorize(
         credentials: Annotated[HTTPAuthorizationCredentials | None, Depends(bearer)],
     ) -> None:
-        if credentials is None or not secrets.compare_digest(credentials.credentials, token):
-            raise HTTPException(401, "管理令牌无效", headers={"WWW-Authenticate": "Bearer"})
+        if credentials is None:
+            raise HTTPException(401, "密码或管理令牌无效", headers={"WWW-Authenticate": "Bearer"})
+        supplied = credentials.credentials
+        ok = secrets.compare_digest(supplied, token)
+        if not ok and resolved_admin_password:
+            ok = secrets.compare_digest(supplied, resolved_admin_password)
+        if not ok:
+            raise HTTPException(401, "密码或管理令牌无效", headers={"WWW-Authenticate": "Bearer"})
 
     async def kernel(request: Request, _: Annotated[None, Depends(authorize)]) -> Kernel:
         return request.app.state.kernel
@@ -229,6 +241,8 @@ def create_app(
             raise HTTPException(401, "密码或令牌无效", headers={"WWW-Authenticate": "Bearer"})
         supplied = credentials.credentials
         ok = secrets.compare_digest(supplied, token)
+        if not ok and resolved_admin_password:
+            ok = secrets.compare_digest(supplied, resolved_admin_password)
         if not ok and resolved_watch_password:
             ok = secrets.compare_digest(supplied, resolved_watch_password)
         if not ok:

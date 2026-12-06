@@ -45,7 +45,7 @@ def test_watch_page_live_api_and_non_intrusive_preview(tmp_path, clock):
         assert old_watch.status_code == 307 and old_watch.headers["location"] == "/live"
 
         admin_page = client.get("/admin")
-        assert admin_page.status_code == 200 and "管理后台" in admin_page.text
+        assert admin_page.status_code == 200 and "管理工作台" in admin_page.text
 
         for asset in ("watch.mjs", "watch-app.mjs"):
             r = client.get(f"/static/{asset}")
@@ -106,6 +106,7 @@ def test_watch_page_live_api_and_non_intrusive_preview(tmp_path, clock):
 
 
 def test_watch_password_grants_readonly_access_only(tmp_path, clock, monkeypatch):
+    monkeypatch.delenv("MKBOT_ADMIN_PASSWORD", raising=False)
     monkeypatch.setenv("MKBOT_WATCH_PASSWORD", "pass-only-8")
     admin_token = "test-admin-token-for-watch-isolation"
     watch_headers = {"Authorization": "Bearer pass-only-8"}
@@ -123,3 +124,22 @@ def test_watch_password_grants_readonly_access_only(tmp_path, clock, monkeypatch
         assert client.get("/api/status", headers=watch_headers).status_code == 401
         assert client.get("/api/config/persona", headers=watch_headers).status_code == 401
         assert client.post("/api/browser/observe", headers=watch_headers).status_code == 401
+
+
+def test_admin_password_unlocks_both_admin_and_live_panels(tmp_path, clock, monkeypatch):
+    monkeypatch.setenv("MKBOT_ADMIN_PASSWORD", "shared-pass-8")
+    monkeypatch.delenv("MKBOT_WATCH_PASSWORD", raising=False)
+    admin_token = "test-admin-token-for-shared-password"
+    pw_headers = {"Authorization": "Bearer shared-pass-8"}
+    wrong_headers = {"Authorization": "Bearer nope"}
+
+    with TestClient(create_app(tmp_path, admin_token, clock=clock)) as client:
+        k = client.app.state.kernel
+        k.browser.driver = FakePeekDriver()
+
+        assert client.get("/api/status", headers=wrong_headers).status_code == 401
+        assert client.get("/api/live", headers=wrong_headers).status_code == 401
+        assert client.get("/api/status", headers=pw_headers).status_code == 200
+        assert client.get("/api/config/persona", headers=pw_headers).status_code == 200
+        assert client.get("/api/live", headers=pw_headers).status_code == 200
+        assert client.get("/api/browser/preview", headers=pw_headers).status_code == 200
