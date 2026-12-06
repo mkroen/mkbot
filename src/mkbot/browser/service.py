@@ -101,6 +101,52 @@ class OperatorClick(BrowserClick):
     request_id: str = Field(min_length=1, max_length=100)
 
 
+ALLOWED_OPERATOR_KEYS = frozenset(
+    {
+        "Enter",
+        "Backspace",
+        "Tab",
+        "Escape",
+        "Space",
+        "Delete",
+        "Home",
+        "End",
+        "PageUp",
+        "PageDown",
+        "ArrowUp",
+        "ArrowDown",
+        "ArrowLeft",
+        "ArrowRight",
+        "Control+a",
+        "Control+c",
+        "Control+v",
+    }
+)
+
+
+class OperatorInteract(StrictModel):
+    action: Literal["click", "wheel", "type", "key", "back", "forward", "reload"]
+    x: float | None = Field(default=None, ge=0, le=5000)
+    y: float | None = Field(default=None, ge=0, le=5000)
+    button: Literal["left", "right", "middle"] = "left"
+    click_count: int = Field(default=1, ge=1, le=2)
+    delta_x: float = Field(default=0, ge=-5000, le=5000)
+    delta_y: float = Field(default=0, ge=-5000, le=5000)
+    text: str = Field(default="", max_length=2000)
+    submit: bool = False
+    key: str = Field(default="", max_length=40)
+
+    @model_validator(mode="after")
+    def valid_args(self):
+        if self.action == "click" and (self.x is None or self.y is None):
+            raise ValueError("点击操作需要提供坐标 x 和 y")
+        if self.action == "key" and self.key not in ALLOWED_OPERATOR_KEYS:
+            raise ValueError(f"不支持的按键：{self.key}")
+        if self.action == "type" and not self.text and not self.submit:
+            raise ValueError("输入内容不能为空")
+        return self
+
+
 class BrowserReview(StrictModel):
     detail: str = Field(min_length=1, max_length=500)
     clicked: bool
@@ -273,7 +319,15 @@ class BrowserWorkspace:
             binding = (target, row["audience"], bool(row["visible"]))
             try:
                 if row["state"] == "opening" or self.driver.binding != binding:
-                    self.driver.open(*binding)
+                    use_cross_origin = (
+                        row["state"] != "opening"
+                        and getattr(self.driver, "supports_navigation", False)
+                        and self.settings().allow_autonomous_navigation
+                    )
+                    if use_cross_origin:
+                        self.driver.open(*binding, allow_cross_origin=True)
+                    else:
+                        self.driver.open(*binding)
                 else:
                     self.driver.check()
             except BrowserUnavailable as exc:
@@ -281,6 +335,7 @@ class BrowserWorkspace:
                 state, detail = "offline", str(exc)
             else:
                 state, detail = "ready", ""
+                self._refresh_preview()
         with self.db.transaction() as tx:
             self._revision(self._row(tx), revision)
             tx.execute(
@@ -641,6 +696,58 @@ class BrowserWorkspace:
         revision, _ = self._claim(None)
         raw, _, _ = await self._submit(self._take_screenshot, None, revision, request.full_page)
         return raw
+
+    async def operator_interact(self, request: OperatorInteract) -> dict:
+        """人工接管状态下直接对浏览器画面执行点击、滚轮、输入、按键与导航。"""
+        with self.db.read() as tx:
+            row = self._row(tx)
+            self._admit(tx, None, row)
+            self._require_page(row)
+            if row["owner"] != "operator":
+                raise Conflict("请先点击「人工接管」获取浏览器控制权")
+            revision = row["revision"]
+        return await self._submit(self._execute_operator_interact, revision, request)
+
+    def _execute_operator_interact(self, revision: int, request: OperatorInteract) -> dict:
+        def guard():
+            with self.db.read() as tx:
+                return self._guard(tx, None, revision)
+
+        if guard()["state"] == "detached":
+            self._activate(revision)
+        self._require_page(guard())
+        interact_fn = getattr(self.driver, "interact", None)
+        if not callable(interact_fn):
+            raise Conflict("当前浏览器驱动不支持人工接管直接交互")
+        try:
+            url, title = interact_fn(
+                request.action,
+                guard,
+                x=request.x,
+                y=request.y,
+                button=request.button,
+                click_count=request.click_count,
+                delta_x=request.delta_x,
+                delta_y=request.delta_y,
+                text=request.text,
+                submit=request.submit,
+                key=request.key,
+            )
+        except BrowserUnavailable as exc:
+            self._offline(revision, str(exc))
+            raise
+        self.observation = None
+        if url:
+            with self.db.transaction() as tx:
+                self._revision(self._row(tx), revision)
+                tx.execute("UPDATE browser_workspace SET url=? WHERE id=1", (url,))
+        snap = self._refresh_preview()
+        return {
+            "ok": True,
+            "url": url,
+            "title": title,
+            "captured_at": snap["captured_at"] if snap else self._now(),
+        }
 
     def _refresh_preview(self) -> dict | None:
         peek = getattr(self.driver, "peek_screenshot", None)

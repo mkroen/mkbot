@@ -13,6 +13,7 @@ from mkbot.browser.service import (
     BrowserScreenshot,
     BrowserTransfer,
     OperatorClick,
+    OperatorInteract,
 )
 from mkbot.runtime.kernel import Kernel
 
@@ -75,6 +76,10 @@ def create_browser_router(kernel_dependency, *, preview_dependency=None):
     @router.post("/click")
     async def click(request: OperatorClick, k: KernelDependency):
         return await k.browser.click(None, request, operator_key=request.request_id)
+
+    @router.post("/interact")
+    async def interact(request: OperatorInteract, k: KernelDependency):
+        return await k.browser.operator_interact(request)
 
     @router.post("/actions/{key}/review")
     def review(key: str, request: BrowserReview, k: KernelDependency):

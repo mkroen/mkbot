@@ -59,6 +59,7 @@ class Chromium:
                 self.profiles / scope,
                 channel=channel,
                 headless=not visible,
+                viewport={"width": 1280, "height": 800},
                 accept_downloads=False,
                 chromium_sandbox=True,
                 timeout=15_000,
@@ -132,6 +133,72 @@ class Chromium:
             return raw, self.page.url, (self.page.title() or "")[:180]
         except Exception:
             return None
+
+    def interact(
+        self,
+        action: str,
+        authorize,
+        *,
+        x: float | None = None,
+        y: float | None = None,
+        button: str = "left",
+        click_count: int = 1,
+        delta_x: float = 0.0,
+        delta_y: float = 0.0,
+        text: str = "",
+        submit: bool = False,
+        key: str = "",
+    ) -> tuple[str, str]:
+        """人工接管模式下的直接鼠标/键盘/导航交互。"""
+        self.check()
+        authorize()
+        try:
+            if action == "click":
+                if x is None or y is None:
+                    raise ValueError("点击操作需要提供坐标 x 和 y")
+                self.page.mouse.click(x, y, button=button, click_count=click_count)
+                self.page.wait_for_timeout(250)
+                with suppress(Exception):
+                    self.page.wait_for_load_state("domcontentloaded", timeout=1_500)
+            elif action == "wheel":
+                if x is not None and y is not None:
+                    self.page.mouse.move(x, y)
+                self.page.mouse.wheel(delta_x, delta_y)
+                self.page.wait_for_timeout(180)
+            elif action == "type":
+                if text:
+                    self.page.keyboard.insert_text(text)
+                if submit:
+                    self.page.keyboard.press("Enter")
+                    with suppress(Exception):
+                        self.page.wait_for_load_state("domcontentloaded", timeout=3_000)
+                self.page.wait_for_timeout(200)
+            elif action == "key":
+                if not key:
+                    raise ValueError("按键操作需要提供键名")
+                self.page.keyboard.press(key)
+                self.page.wait_for_timeout(200)
+                with suppress(Exception):
+                    self.page.wait_for_load_state("domcontentloaded", timeout=1_500)
+            elif action == "back":
+                with suppress(Exception):
+                    self.page.go_back(wait_until="domcontentloaded", timeout=10_000)
+            elif action == "forward":
+                with suppress(Exception):
+                    self.page.go_forward(wait_until="domcontentloaded", timeout=10_000)
+            elif action == "reload":
+                self.page.reload(wait_until="domcontentloaded", timeout=15_000)
+            else:
+                raise ValueError(f"不支持的交互动作：{action}")
+            self.origin = self.page.evaluate("location.origin")
+            if self.binding:
+                self.binding = (self.page.url, self.binding[1], self.binding[2])
+            return self.page.url, (self.page.title() or "")[:180]
+        except ValueError:
+            raise
+        except Exception as exc:
+            logger.warning("人工接管浏览器交互失败 (%s): %s", action, _brief_error(exc))
+            raise BrowserUnavailable(f"浏览器交互失败（{_brief_error(exc)}）") from None
 
     def perform(
         self,

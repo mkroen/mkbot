@@ -1,10 +1,12 @@
 import { api, clearBlobCache, getToken, setToken, toast } from "./api.mjs";
+import { mountBrowserTakeoverView } from "./browser-takeover.mjs";
 import { mountChatView } from "./chat.mjs";
 import { mountChannelsView, mountLifeView, mountMemoryView, mountPluginsView, mountSettingsView } from "./views.mjs";
 
 const ROUTES = {
   chat: mountChatView,
   life: mountLifeView,
+  browser: mountBrowserTakeoverView,
   memory: mountMemoryView,
   channels: mountChannelsView,
   plugins: mountPluginsView,

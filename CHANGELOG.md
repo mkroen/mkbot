@@ -11,6 +11,7 @@
 - **腾讯官方 QQ Bot WebSocket 与主动私聊**：`mkbot-channel-tencent` 修正正式环境令牌接口为 `https://bots.qq.com/app/getAppAccessToken`，新增官方 WebSocket Gateway 接入模式（`transport: "websocket"`，免公网域名回调，支持心跳/重连/续传及 `FRIEND_ADD` / `C2C_MSG_RECEIVE` 路由注册），并支持在 `allow_outreach: true` 下向已授权 C2C 联系人发送主动私聊消息（不带 `msg_id`）。
 - **只读实时围观与零干扰浏览镜像**：新增只读接口 `GET /api/live` 与 `GET /api/browser/preview`（绝不抢占角色浏览器控制权或修改工作区版本），分离独立只读围观页 `/live` 与完整管理工作台 `/admin`，支持可选环境变量 `MKBOT_WATCH_PASSWORD` / `MKBOT_ADMIN_PASSWORD` 与 3 秒自动刷新状态、浏览画面截图、网页正文摘录、浏览足迹与分类时间线。
 - **自主冲浪公网见闻分享**：`memory.share_autonomous_web_memories`（默认开启）允许角色将自主独处期间浏览公开网页（`browser__*`）所沉淀的记忆用于 `outreach` 跨会话分享，私聊内工具与消息仍严格按原会话隔离。
+- **管理端交互式浏览器接管**：新增 `POST /api/browser/interact` 与 `/admin#browser`（「🌐 浏览器接管」）大屏交互工作台，支持在人工接管期间直接在网页画面上鼠标点击、滚轮滚动、中文键盘输入、按键及后退/刷新操作，并与角色自主浏览共享同一持久化 Profile 目录，交回控制权后登录态无缝保留。
 
 ## 0.2.0a1
 

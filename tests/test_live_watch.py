@@ -143,3 +143,85 @@ def test_admin_password_unlocks_both_admin_and_live_panels(tmp_path, clock, monk
         assert client.get("/api/config/persona", headers=pw_headers).status_code == 200
         assert client.get("/api/live", headers=pw_headers).status_code == 200
         assert client.get("/api/browser/preview", headers=pw_headers).status_code == 200
+
+
+def test_operator_interactive_browser_takeover_requires_owner_and_admin_auth(
+    tmp_path, clock, monkeypatch
+):
+    monkeypatch.delenv("MKBOT_ADMIN_PASSWORD", raising=False)
+    monkeypatch.setenv("MKBOT_WATCH_PASSWORD", "watch-only-8")
+    admin_token = "test-admin-token-for-takeover"
+    admin_headers = {"Authorization": f"Bearer {admin_token}"}
+    watch_headers = {"Authorization": "Bearer watch-only-8"}
+
+    class FakeInteractiveDriver(FakePeekDriver):
+        def __init__(self):
+            super().__init__()
+            self.actions = []
+
+        def interact(self, action, authorize, **kwargs):
+            authorize()
+            self.actions.append((action, kwargs))
+            return "https://www.bilibili.com/login", "登录 - 哔哩哔哩"
+
+    with TestClient(create_app(tmp_path, admin_token, clock=clock)) as client:
+        assert client.get("/static/browser-takeover.mjs").status_code == 200
+        k = client.app.state.kernel
+        driver = FakeInteractiveDriver()
+        k.browser.driver = driver
+        with k.db.transaction() as tx:
+            tx.execute(
+                "UPDATE browser_workspace SET url=?,audience='@self',owner=NULL,revision=3,"
+                "state='ready',page_state='ready' WHERE id=1",
+                ("https://www.bilibili.com/",),
+            )
+
+        # Watch-only password must be rejected on /interact.
+        assert (
+            client.post(
+                "/api/browser/interact",
+                headers=watch_headers,
+                json={"action": "click", "x": 100, "y": 100},
+            ).status_code
+            == 401
+        )
+        # Must fail with 409 before operator claims ownership.
+        assert (
+            client.post(
+                "/api/browser/interact",
+                headers=admin_headers,
+                json={"action": "click", "x": 100, "y": 100},
+            ).status_code
+            == 409
+        )
+        # Validation checks.
+        assert (
+            client.post(
+                "/api/browser/interact",
+                headers=admin_headers,
+                json={"action": "key", "key": "F12"},
+            ).status_code
+            == 422
+        )
+
+        # Claim operator ownership and verify click + type + wheel + url update.
+        with k.db.transaction() as tx:
+            tx.execute("UPDATE browser_workspace SET owner='operator' WHERE id=1")
+        res = client.post(
+            "/api/browser/interact",
+            headers=admin_headers,
+            json={"action": "click", "x": 640, "y": 320},
+        )
+        assert res.status_code == 200
+        assert res.json()["url"] == "https://www.bilibili.com/login"
+        assert driver.actions[-1][0] == "click"
+        assert k.browser.status()["url"] == "https://www.bilibili.com/login"
+
+        res2 = client.post(
+            "/api/browser/interact",
+            headers=admin_headers,
+            json={"action": "type", "text": "千夜子", "submit": True},
+        )
+        assert res2.status_code == 200
+        assert driver.actions[-1][0] == "type"
+        assert driver.actions[-1][1]["text"] == "千夜子"

@@ -163,7 +163,17 @@ export function mountLifeView(container) {
           h(
             "div",
             { class: "card" },
-            h("div", { class: "card-title" }, h("span", {}, "实时浏览器工作区"), h("span", { class: "tag" }, `${browser.state} · 控制方：${browser.owner || "空闲"}`)),
+            h(
+              "div",
+              { class: "card-title" },
+              h("span", {}, "实时浏览器工作区"),
+              h(
+                "div",
+                { class: "row" },
+                h("span", { class: "tag" }, `${browser.state} · 控制方：${browser.owner || "空闲"}`),
+                h("a", { href: "#browser", class: "btn btn-sm btn-primary" }, "交互式接管 →")
+              )
+            ),
             h(
               "div",
               { class: "row" },
