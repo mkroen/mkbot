@@ -77,13 +77,32 @@ async function enterApp() {
 
 loginForm.addEventListener("submit", async (e) => {
   e.preventDefault();
-  setToken(tokenInput.value);
+  const val = tokenInput.value.trim();
+  if (!val) return;
   try {
-    await enterApp();
-    tokenInput.value = "";
+    const adminRes = await fetch("/api/status", {
+      headers: { Authorization: `Bearer ${val}` },
+    });
+    if (adminRes.ok) {
+      setToken(val);
+      await enterApp();
+      tokenInput.value = "";
+      return;
+    }
+    const watchRes = await fetch("/api/live?limit=5", {
+      headers: { Authorization: `Bearer ${val}` },
+    });
+    if (watchRes.ok) {
+      localStorage.setItem("mkbot_watch_password", val);
+      setToken(val);
+      window.location.replace("/watch");
+      return;
+    }
+    setToken("");
+    showAuth("令牌或围观密码无效");
   } catch (err) {
     setToken("");
-    showAuth(err.message || "令牌验证失败");
+    showAuth(err.message || "验证失败");
   }
 });
 
@@ -104,7 +123,15 @@ window.addEventListener("mkbot:unauthorized", () => {
 });
 
 if (getToken()) {
-  enterApp().catch(() => showAuth());
+  enterApp().catch(() => {
+    if (window.location.hash === "#watch" && localStorage.getItem("mkbot_watch_password")) {
+      window.location.replace("/watch");
+      return;
+    }
+    showAuth();
+  });
+} else if (window.location.hash === "#watch" && localStorage.getItem("mkbot_watch_password")) {
+  window.location.replace("/watch");
 } else {
   showAuth();
 }
