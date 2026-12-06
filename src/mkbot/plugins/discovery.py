@@ -112,6 +112,26 @@ def search_page(rows, inline, directory, query, offset):
         body = (title + " " + row["description"] + " " + row.get("when_to_use", "")).casefold()
         if all(word in body for word in words):
             matches.append((sum(word not in title for word in words), row["name"].casefold(), pid))
+    if not matches and len(words) > 1:
+        fallback = []
+        for pid, row in rows.items():
+            if not usable_card(row, inline, rows, directory):
+                continue
+            title = (pid + " " + row["name"]).casefold()
+            body = (title + " " + row["description"] + " " + row.get("when_to_use", "")).casefold()
+            hits = sum(word in body for word in words)
+            if hits:
+                fallback.append(
+                    (-hits, sum(word not in title for word in words), row["name"].casefold(), pid)
+                )
+        fallback.sort()
+        return {
+            "matches": [
+                [pid, digest(rows[pid]["binding"])]
+                for _, _, _, pid in fallback[offset : offset + CARD_COUNT]
+            ],
+            "next_offset": offset + CARD_COUNT if offset + CARD_COUNT < len(fallback) else None,
+        }
     matches.sort()
     return {
         "matches": [

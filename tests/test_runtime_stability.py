@@ -597,5 +597,58 @@ def test_autonomous_public_web_tool_memory_can_be_shared_while_private_chat_stay
                 ),
                 activity_id=priv["id"],
             )
+
+        # Operator-origin restricted goal in idle context must still block public web publishing.
+        op_work = k.activities.create(
+            ActivityRequest(kind="work", goal="操作者的内部私密目标", origin="operator")
+        )
+        with k.db.transaction() as tx:
+            k.memory.select_activity_scope_in(tx, op_work["id"], idle["id"])
+        with pytest.raises(Conflict, match="扩大来源范围"):
+            k.memory.propose(
+                MemoryProposal(
+                    kind="experience",
+                    subjects=["self"],
+                    content="带私密操作者上下文时不能借网页外发",
+                    source_refs=["tool:web-idle-1"],
+                    disclosure_scope=["*"],
+                ),
+                activity_id=idle["id"],
+            )
     finally:
         k.close()
+
+
+def test_skill_directory_search_falls_back_to_partial_match_on_multi_word_queries():
+    """多词查询严格 AND 无命中时回退到按命中词数排序，避免搜 'mcp_computer 书桌' 返回空。"""
+    from mkbot.plugins.discovery import search_page
+
+    rows = {
+        "skills": {
+            "id": "skills",
+            "name": "技能目录",
+            "description": "目录",
+            "on_demand": False,
+            "binding": {"id": "skills", "version": "1", "revision": 1, "dependencies": {}},
+        },
+        "mcp_computer": {
+            "id": "mcp_computer",
+            "name": "电脑工作区",
+            "description": "沙箱文件读写与命令执行",
+            "when_to_use": "需要读写文件时",
+            "on_demand": True,
+            "binding": {"id": "mcp_computer", "version": "1", "revision": 1, "dependencies": {}},
+        },
+        "browser": {
+            "id": "browser",
+            "name": "浏览器",
+            "description": "上网冲浪与网页检索",
+            "when_to_use": "浏览公开网页",
+            "on_demand": True,
+            "binding": {"id": "browser", "version": "1", "revision": 1, "dependencies": {}},
+        },
+    }
+    page = search_page(rows, {"skills"}, "skills", "mcp_computer 书桌 文件", 0)
+    assert [item[0] for item in page["matches"]] == ["mcp_computer"]
+    # Single-word unmatched query still returns empty.
+    assert search_page(rows, {"skills"}, "skills", "完全不存在的能力", 0)["matches"] == []

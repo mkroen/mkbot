@@ -458,8 +458,15 @@ class MemoryService:
                     scope_only_ids.add(parent["id"])
         if not operator:
             self.lifecycle.check_admission(tx, activity_id)
+        activity_origin = None
+        if activity_id:
+            act_row = tx.execute(
+                "SELECT origin FROM activities WHERE id=?", (activity_id,)
+            ).fetchone()
+            activity_origin = act_row["origin"] if act_row else None
         roots, parents, scope_parents, use_scopes, disclosure_scopes = {}, [], [], [], []
-        explicit_disclosure_scopes: list[list[str]] = []
+        explicit_all_public_web = bool(proposal.source_refs)
+        has_restricted_operator_context = False
         context_use_scopes: list[list[str]] = []
         context_disclosure_scopes: list[list[str]] = []
         source_roles = {}
@@ -489,6 +496,11 @@ class MemoryService:
                 disclosure_scopes.append(parent["disclosure_scope"])
                 context_use_scopes.append(parent["use_scope"])
                 context_disclosure_scopes.append(parent["disclosure_scope"])
+                if parent["disclosure_scope"] != ["*"] and any(
+                    self._source(tx, root)["actor_id"] == "operator"
+                    for root in parent["source_refs"]
+                ):
+                    has_restricted_operator_context = True
                 scope_parents.append(parent)
                 register(self._scope_dependency(tx, parent, memory_id), "scope")
         reading_refs = [ref[5:] for ref in refs if ref.startswith("tool:")]
@@ -529,13 +541,20 @@ class MemoryService:
                         register(self._scope_dependency(tx, parent, memory_id), "scope")
                         continue
                 else:
-                    explicit_disclosure_scopes.append(parent["disclosure_scope"])
+                    explicit_all_public_web = False
                     parents.append(parent)
                 for root in parent["source_refs"]:
+                    root_source = self._source(tx, root)
                     register(
-                        self._source(tx, root),
+                        root_source,
                         parent["source_roles"][root] if explicit else "scope",
                     )
+                    if (
+                        not explicit
+                        and root_source["actor_id"] == "operator"
+                        and parent["disclosure_scope"] != ["*"]
+                    ):
+                        has_restricted_operator_context = True
                     if explicit and root in parent["evidence_refs"]:
                         explicit_evidence.add(root)
             else:
@@ -546,15 +565,27 @@ class MemoryService:
                 disclosure_scopes.append(source["disclosure_scope"])
                 if explicit and source["independent"]:
                     explicit_evidence.add(ref)
-                    explicit_disclosure_scopes.append(source["disclosure_scope"])
+                    if not (
+                        ref.startswith("tool:")
+                        and source["kind"] == "tool_report"
+                        and source["use_scope"] == ["*"]
+                        and source["disclosure_scope"] == ["*"]
+                    ):
+                        explicit_all_public_web = False
                 else:
+                    if ref in proposal.source_refs:
+                        explicit_all_public_web = False
                     context_use_scopes.append(source["use_scope"])
                     context_disclosure_scopes.append(source["disclosure_scope"])
+                    if source["actor_id"] == "operator" and source["disclosure_scope"] != ["*"]:
+                        has_restricted_operator_context = True
         public_self_web = (
             audience == "@self"
+            and not operator
+            and activity_origin == "autonomous"
             and self.settings().share_autonomous_web_memories
-            and bool(explicit_disclosure_scopes)
-            and all(scope == ["*"] for scope in explicit_disclosure_scopes)
+            and explicit_all_public_web
+            and not has_restricted_operator_context
             and all(
                 set(scope) <= {"*", "@self"}
                 for scope in context_use_scopes + context_disclosure_scopes
