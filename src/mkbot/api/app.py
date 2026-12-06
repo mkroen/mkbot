@@ -187,6 +187,7 @@ def create_app(
     async def lifespan(app: FastAPI):
         kernel = Kernel(data_dir, clock, channel_adapters=adapters)
         app.state.kernel = kernel
+        await kernel.mcp.sync_enabled()
         timer = asyncio.create_task(kernel.run_timers(), name="mkbot-clock")
         try:
             yield

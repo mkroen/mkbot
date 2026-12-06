@@ -24,6 +24,7 @@ class SchedulerSettings(StrictModel):
     minimum_defer_seconds: int = Field(default=60, ge=1, le=86400)
     idle_interval_seconds: int = Field(default=1800, ge=60, le=86400)
     idle_max_runs_per_day: int = Field(default=24, ge=0, le=1000)
+    auto_retire_exhausted_idle: bool = True
     max_chat_burst: int = Field(default=4, ge=1, le=100)
     max_open_plans: int = Field(default=20, ge=1, le=200)
     max_plans_per_root: int = Field(default=4, ge=1, le=20)

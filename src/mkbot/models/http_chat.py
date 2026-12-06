@@ -33,8 +33,10 @@ ALLOWED_PARAMETERS = {
     "stop",
     "response_format",
     "reasoning_effort",
+    "reasoning_budget",
     "thinking",
     "enable_thinking",
+    "chat_template_kwargs",
 }
 
 

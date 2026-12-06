@@ -8,7 +8,7 @@ from typing import TYPE_CHECKING
 
 from pydantic import ValidationError
 
-from mkbot.assets.model_media import IMAGE_FORMAT
+from mkbot.assets.model_media import IMAGE_FORMAT, strip_json_fence
 from mkbot.assets.reading import PASSAGE_FORMAT
 from mkbot.domain.errors import AdmissionDenied, Conflict, ContextInvalidated, NotFound
 from mkbot.domain.models import ActivityRequest
@@ -530,7 +530,7 @@ class MemoryConsolidation:
         if len(text) > 60000:
             raise ValueError("整理结果过长")
         try:
-            result = ConsolidationResult.model_validate_json(text)
+            result = ConsolidationResult.model_validate_json(strip_json_fence(text))
         except ValidationError:
             raise ValueError("整理结果必须是符合约定的 JSON") from None
         settings = self.job_settings(activity["id"])

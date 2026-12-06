@@ -3,14 +3,16 @@
 from __future__ import annotations
 
 import asyncio
+import fnmatch
 import json
+import logging
 import os
 import re
 from contextlib import suppress
 from typing import TYPE_CHECKING, Any, Literal
 
 import httpx
-from pydantic import Field, model_validator
+from pydantic import Field, field_validator, model_validator
 
 from mkbot.domain.errors import Conflict, NotFound
 from mkbot.domain.models import StrictModel
@@ -22,6 +24,7 @@ if TYPE_CHECKING:
 
 PROTOCOL_VERSION = "2024-11-05"
 SERVER_NAME_RE = r"^[a-z][a-z0-9_]{0,23}$"
+logger = logging.getLogger(__name__)
 
 
 class McpServerConfig(StrictModel):
@@ -34,9 +37,21 @@ class McpServerConfig(StrictModel):
     env: dict[str, str] = Field(default_factory=dict, max_length=64)
     url: str | None = Field(default=None, max_length=1000)
     headers: dict[str, str] = Field(default_factory=dict, max_length=32)
-    timeout_seconds: float = Field(default=30.0, ge=1.0, le=300.0)
+    timeout_seconds: float = Field(default=30.0, ge=1.0, le=600.0)
     audience: str = Field(default="*", min_length=1, max_length=200)
     on_demand: bool = True
+    effect: Literal["external", "local", "read_only"] = "external"
+    auto_sync: bool = True
+    allowed_tools: list[str] = Field(default_factory=list, max_length=128)
+    blocked_tools: list[str] = Field(default_factory=list, max_length=128)
+
+    @field_validator("allowed_tools", "blocked_tools")
+    @classmethod
+    def clean_tool_filters(cls, values: list[str]) -> list[str]:
+        cleaned = [item.strip() for item in values if item and item.strip()]
+        if len(cleaned) != len(values):
+            raise ValueError("工具过滤模式不能为空字符串")
+        return list(dict.fromkeys(cleaned))
 
     @model_validator(mode="after")
     def validate_transport(self):
@@ -113,7 +128,10 @@ class McpClient:
             **self.config.headers,
         }
         async with httpx.AsyncClient(
-            timeout=self.config.timeout_seconds, trust_env=False
+            timeout=httpx.Timeout(
+                self.config.timeout_seconds, connect=min(10.0, self.config.timeout_seconds)
+            ),
+            trust_env=False,
         ) as client:
             init_resp = await client.post(
                 self.config.url,
@@ -277,6 +295,11 @@ class McpManager:
                     "description": server.description,
                     "audience": server.audience,
                     "on_demand": server.on_demand,
+                    "effect": server.effect,
+                    "timeout_seconds": server.timeout_seconds,
+                    "auto_sync": server.auto_sync,
+                    "allowed_tools": server.allowed_tools,
+                    "blocked_tools": server.blocked_tools,
                     "synced": pid in self.k.plugins.plugins,
                     "tool_count": info.get("tool_count", 0),
                     "tools": info.get("tools", []),
@@ -286,6 +309,19 @@ class McpManager:
             )
         return items
 
+    @staticmethod
+    def _tool_permitted(server: McpServerConfig, remote_name: str, local_name: str) -> bool:
+        names = (remote_name, local_name)
+        if server.allowed_tools and not any(
+            fnmatch.fnmatchcase(name, pattern) for name in names for pattern in server.allowed_tools
+        ):
+            return False
+        if server.blocked_tools and any(
+            fnmatch.fnmatchcase(name, pattern) for name in names for pattern in server.blocked_tools
+        ):
+            return False
+        return True
+
     def _build_plugin(self, server: McpServerConfig, remote_tools: list[dict[str, Any]]) -> Plugin:
         client = McpClient(server)
         taken: set[str] = set()
@@ -293,17 +329,29 @@ class McpManager:
         for spec in remote_tools:
             remote_name = str(spec["name"])
             local_name = _sanitize_tool_name(remote_name, taken)
+            if not self._tool_permitted(server, remote_name, local_name):
+                continue
             desc = str(spec.get("description") or f"MCP 工具 {remote_name}")[:1000]
             schema = spec.get("inputSchema")
             if not isinstance(schema, dict) or schema.get("type") != "object":
                 schema = {"type": "object", "properties": {}}
 
-            def make_handler(target: str):
+            def make_handler(target: str, limit: float = server.timeout_seconds):
                 async def invoke(_ctx, args: DynamicArgs) -> ToolResult:
                     try:
-                        return await client.call_tool(target, args.model_dump())
+                        return await asyncio.wait_for(
+                            client.call_tool(target, args.model_dump()),
+                            timeout=limit,
+                        )
                     except (TimeoutError, Conflict, httpx.HTTPError, OSError) as exc:
-                        return ToolResult(ok=False, error=str(exc)[:1800])
+                        detail = str(exc).strip()
+                        if not detail:
+                            detail = (
+                                f"MCP 工具调用超时（>{limit:g}s）"
+                                if isinstance(exc, (TimeoutError, httpx.TimeoutException))
+                                else f"MCP 调用失败：{type(exc).__name__}"
+                            )
+                        return ToolResult(ok=False, error=detail[:1800])
 
                 return invoke
 
@@ -313,8 +361,9 @@ class McpManager:
                     description=desc,
                     arguments=DynamicArgs,
                     handler=make_handler(remote_name),
-                    effect="external",
-                    timeout_seconds=min(server.timeout_seconds, 600.0),
+                    effect=server.effect,
+                    # 外层留出超时余量，确保内部 wait_for 先返回错误而非锁死为 unknown。
+                    timeout_seconds=min(server.timeout_seconds + 15.0, 615.0),
                     evidence_kind="observation",
                     raw_schema=schema,
                 )
@@ -359,3 +408,15 @@ class McpManager:
             }
             raise Conflict(f"同步 MCP 服务器 {name} 失败：{exc}") from exc
         return next(item for item in self.servers() if item["name"] == name)
+
+    async def sync_enabled(self) -> list[dict[str, Any]]:
+        """启动时自动同步所有启用且允许 auto_sync 的 MCP 服务器，单个失败不阻塞启动。"""
+        results: list[dict[str, Any]] = []
+        for server in self.settings().servers:
+            if not (server.enabled and server.auto_sync):
+                continue
+            try:
+                results.append(await self.sync_server(server.name))
+            except Exception as exc:
+                logger.warning("启动自动同步 MCP 服务器 %s 失败: %s", server.name, exc)
+        return results

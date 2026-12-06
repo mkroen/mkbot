@@ -14,7 +14,9 @@
 - `api_key_env`: `null`（本地无需 API Key）
 - `proxy_url`: `null`，`use_system_proxy`: `false`（**回环地址强制直连，绝不误走代理**）
 - `prices`: 可省略，默认全为 `0`（不计费）
-- `parameters`: 支持透传 `temperature`、`top_p`、`top_k`、`min_p`、`repetition_penalty`、`enable_thinking`
+- `parameters`: 支持透传 `temperature`、`top_p`、`top_k`、`min_p`、`repetition_penalty`、`enable_thinking`、`reasoning_budget`、`chat_template_kwargs`
+- `max_context_tokens`: 可选，按本地推理服务实际 `--ctx-size`（如 `65536`）填写，接近窗口上限前将自动触发工具历史折叠
+- `include_reasoning_in_history`: 可选（默认 `true`），思考模型（Qwen3/Qwen4/DeepSeek-R1）建议设为 `false`，避免历史思考链撑爆上下文
 
 ### 方案 B：云端 API（Google Gemini / OpenAI 兼容 + 代理）
 

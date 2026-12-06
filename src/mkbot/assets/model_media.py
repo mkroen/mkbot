@@ -15,11 +15,23 @@ VISION_GUIDANCE = (
 )
 
 
+def strip_json_fence(text: str) -> str:
+    """剥离常见开源模型在 JSON 外层包裹的单个 Markdown 代码围栏。"""
+    stripped = text.strip()
+    if stripped.startswith("```") and stripped.endswith("```"):
+        first_nl = stripped.find("\n")
+        if first_nl != -1:
+            inner = stripped[first_nl + 1 : -3].strip()
+            if inner:
+                return inner
+    return text
+
+
 def observation_fields(reply, fields):
     if reply.tool_calls or reply.finish_reason not in (None, "stop"):
         return None
     try:
-        data = json.loads(reply.text)
+        data = json.loads(strip_json_fence(reply.text))
     except (ValueError, RecursionError):
         return None
     if (
@@ -47,7 +59,7 @@ class ImageRead:
                 ),
             ],
             role=self.role,
-            max_output_tokens=1024,
+            max_output_tokens=2048,
         )
 
 
@@ -90,7 +102,7 @@ class MediaRead:
         if reply.tool_calls or reply.finish_reason not in (None, "stop"):
             raise ValueError("模型未返回完整转写")
         try:
-            data = json.loads(reply.text)
+            data = json.loads(strip_json_fence(reply.text))
         except ValueError:
             raise ValueError("模型未返回可核对的转写格式") from None
         if not isinstance(data, dict) or set(data) != {"text"} or not isinstance(data["text"], str):

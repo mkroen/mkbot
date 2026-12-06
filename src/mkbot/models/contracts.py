@@ -157,6 +157,8 @@ class Route(ModelDestination):
     stream: bool = False
     image_input_tokens: int = Field(default=8192, ge=1, le=100_000)
     audio_input_tokens: int = Field(default=2048, ge=1, le=100_000)
+    max_context_tokens: int | None = Field(default=None, ge=1024, le=2_000_000)
+    include_reasoning_in_history: bool = True
 
 
 class Endpoint(StrictModel):
@@ -264,6 +266,7 @@ class ProviderError(Exception):
             "auth",
             "invalid_request",
             "invalid_response",
+            "output_truncated",
             "missing_audio",
             "speech_mismatch",
             "stream_interrupted",
@@ -284,6 +287,10 @@ class ModelUnavailable(MkbotError):
         super().__init__(reason)
         self.retry_at = retry_at
         self.wait_for_routes = wait_for_routes
+
+
+class ModelOutputTruncated(ModelUnavailable):
+    """模型因达到输出长度上限被截断；属于上下文或输出上限问题，不应熔断供应商。"""
 
 
 class Provider(Protocol):

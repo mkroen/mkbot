@@ -222,6 +222,9 @@ class Coordinator:
             raise ValueError("唤醒时间必须在未来")
         if self.k.lifecycle.state()["phase"] != "awake":
             raise Conflict("只有清醒时可以决定休息")
+        keep_awake = self.k.body.inspect()["state"].get("keep_awake_until")
+        if keep_awake and keep_awake > timestamp(self.clock.now()):
+            raise Conflict("当前处于人工保持清醒时段，暂不入睡，可改为等待或继续其他活动")
         return self._store_rest(activity_id, "sleep", request, invocation_key)
 
     def _internal_activity(self, activity_id: str) -> None:
@@ -1147,6 +1150,35 @@ class Coordinator:
             result = await self.k.agent.run(selected, step_yield_check=should_yield)
             if result["status"] == "completed":
                 self.finish(selected)
+            elif (
+                settings.auto_retire_exhausted_idle
+                and job["lane"] == "idle"
+                and result["status"] == "paused"
+                and not result.get("remote_job")
+                and not result.get("yielded")
+                and result.get("stop_kind") in ("execution_limit", "no_progress")
+            ):
+                # 无在途外部副作用的自主独处活动触达步数/无进展上限时，自动归档以免饿死后续调度。
+                retired_now = timestamp(self.clock.now())
+                reason = result.get("reason", "空闲活动已达预算上限并自动结束")
+                with self.db.transaction() as tx:
+                    self.k.activities.transition_in(tx, selected, "cancelled")
+                    tx.execute(
+                        "UPDATE scheduler_jobs SET status='done',reason=?,updated_at=? "
+                        "WHERE activity_id=?",
+                        (reason, retired_now, selected),
+                    )
+                    audit(
+                        tx,
+                        "scheduler.idle_retired",
+                        selected,
+                        {
+                            "stop_kind": result.get("stop_kind"),
+                            "reason": result.get("reason", ""),
+                        },
+                        retired_now,
+                    )
+                result = result | {"status": "cancelled", "retired": True}
             elif not result.get("remote_job"):
                 status = (
                     "held"

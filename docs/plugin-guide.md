@@ -22,13 +22,17 @@
       "transport": "http",
       "url": "https://example.com/mcp",
       "headers": { "Authorization": "Bearer ..." },
-      "on_demand": true
+      "on_demand": true,
+      "effect": "local",
+      "timeout_seconds": 180,
+      "auto_sync": true,
+      "blocked_tools": ["browser_*"]
     }
   ]
 }
 ```
 
-挂载后工具以 `mcp_<name>__<tool>` 注册，默认 `on_demand: true`（角色需要时通过 `skills__search` / `skills__open` 按需加载，避免拖慢本地小模型）。
+挂载后工具以 `mcp_<name>__<tool>` 注册，默认 `on_demand: true`（在系统提示中展示精简按需目录，角色需要时通过 `skills__search` / `skills__open` 加载）。服务启动时会自动同步所有 `enabled: true` 且 `auto_sync: true` 的 MCP 服务器；对于隔离沙盒或计算型 MCP，建议将 `effect` 设为 `"local"` 或 `"read_only"` 并按需配置 `allowed_tools` / `blocked_tools` 过滤冗余工具。
 
 ## 2. Markdown 技能卡（零代码）
 

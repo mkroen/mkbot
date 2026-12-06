@@ -26,6 +26,7 @@ from mkbot.models.contracts import (
     GatewaySettings,
     Message,
     ModelInputTooLarge,
+    ModelOutputTruncated,
     ModelReply,
     ModelRequest,
     ModelUnavailable,
@@ -65,6 +66,38 @@ def logical_request_bytes(role, messages, tools, max_output_tokens, *, speech_vo
             **({"speech_voice": speech_voice} if speech_voice else {}),
         }
     ).encode()
+
+
+def _route_messages(messages: list[Message], route: Route) -> list[Message]:
+    if route.include_reasoning_in_history:
+        return messages
+    return [
+        m.model_copy(update={"reasoning_content": None})
+        if m.role == "assistant" and m.reasoning_content is not None
+        else m
+        for m in messages
+    ]
+
+
+def _route_exceeds_context(
+    role: str,
+    route_messages: list[Message],
+    tool_specs: list[dict],
+    max_output_tokens: int,
+    route: Route,
+    *,
+    speech_voice: str | None = None,
+) -> bool:
+    if route.max_context_tokens is None:
+        return False
+    available_tokens = max(512, route.max_context_tokens - max_output_tokens)
+    byte_cap = int(available_tokens * 2.2)
+    size = len(
+        logical_request_bytes(
+            role, route_messages, tool_specs, max_output_tokens, speech_voice=speech_voice
+        )
+    )
+    return size > byte_cap
 
 
 class ModelGateway:
@@ -182,6 +215,22 @@ class ModelGateway:
         )
         if len(messages) > MAX_MESSAGES or len(encoded) > MAX_LOGICAL_BYTES:
             raise ModelInputTooLarge("单次模型上下文超过本地大小限制")
+        if (
+            all(route.max_context_tokens is not None for route in routes)
+            and not self._history(activity_id, key)
+            and all(
+                _route_exceeds_context(
+                    role,
+                    _route_messages(messages, route),
+                    tool_specs,
+                    max_output_tokens,
+                    route,
+                    speech_voice=speech_voice,
+                )
+                for route in routes
+            )
+        ):
+            raise ModelInputTooLarge("单次模型上下文超过当前路由窗口限制")
         fingerprint = hashlib.sha256(encoded).hexdigest()
 
         def same_request(row):
@@ -222,10 +271,12 @@ class ModelGateway:
                 raise NotFound(f"供应商适配器 {route.provider} 尚未实现流式协议")
         auth_blocked = set()
         speech_error = None
+        output_truncated = False
         for route in routes:
+            route_messages = _route_messages(messages, route)
             request = ModelRequest(
                 model=route.model,
-                messages=messages,
+                messages=route_messages,
                 tools=tools or [],
                 max_output_tokens=max_output_tokens,
                 parameters=route.parameters,
@@ -393,6 +444,9 @@ class ModelGateway:
                         raise ModelUnavailable(speech_error) from None
                 if speech_voice and exc.kind == "timeout":
                     raise ModelUnavailable("语音模型请求超时，用量与结果待核对") from None
+                if exc.kind == "output_truncated":
+                    output_truncated = True
+                    continue
                 if exc.kind in ("invalid_request", "timeout"):
                     raise ModelUnavailable(f"模型调用停止：{exc.kind}") from None
                 continue
@@ -450,6 +504,8 @@ class ModelGateway:
                     self.chat_previews.end(attempt_id)
         if speech_error:
             raise ModelUnavailable(speech_error)
+        if output_truncated:
+            raise ModelOutputTruncated("模型输出达到长度上限被截断，已保留账本")
         history = self._history(activity_id, key)
         if len(history) >= settings.max_attempts:
             raise ModelUnavailable("该请求的累计尝试次数已达上限")
@@ -639,7 +695,7 @@ class ModelGateway:
     ):
         now = timestamp(self.clock.now())
         retry_at = None
-        if status == "failed" and error_kind not in ("auth", "invalid_request"):
+        if status == "failed" and error_kind not in ("auth", "invalid_request", "output_truncated"):
             delay = max(1, min(retry_after or 10, 3600))
             retry_at = timestamp(self.clock.now() + timedelta(seconds=delay))
         with self.db.transaction() as tx:

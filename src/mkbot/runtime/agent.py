@@ -3,6 +3,7 @@
 import hashlib
 import json
 from collections.abc import Callable
+from datetime import datetime
 from typing import TYPE_CHECKING
 
 from pydantic import Field
@@ -25,6 +26,7 @@ from mkbot.domain.models import StrictModel
 from mkbot.models.contracts import (
     Message,
     ModelInputTooLarge,
+    ModelOutputTruncated,
     ModelReply,
     ModelUnavailable,
     ToolDefinition,
@@ -47,6 +49,36 @@ class ExecutionSettings(StrictModel):
     max_seconds: int = Field(default=600, ge=1, le=3600)
     max_output_tokens: int = Field(default=1024, ge=1, le=8192)
     max_context_refreshes: int = Field(default=2, ge=0, le=10)
+    runtime_refresh_interval_seconds: int = Field(default=600, ge=0, le=3600)
+
+
+def _runtime_needs_refresh(prev: dict, fresh: dict, interval_seconds: int) -> bool:
+    """仅在关键状态变化、进入收尾预算阈值或超过间隔时刷新头部状态，以保活 KV Cache。"""
+    if interval_seconds == 0:
+        return True
+    if (
+        prev.get("phase") != fresh.get("phase")
+        or prev.get("memory_under_review") != fresh.get("memory_under_review")
+        or prev.get("body", {}).get("keep_awake_until")
+        != fresh.get("body", {}).get("keep_awake_until")
+        or prev.get("body", {}).get("tired") != fresh.get("body", {}).get("tired")
+    ):
+        return True
+    prev_metrics = (prev.get("execution_budget") or {}).get("metrics") or {}
+    fresh_metrics = (fresh.get("execution_budget") or {}).get("metrics") or {}
+    for metric, threshold in (("steps", 3), ("seconds", 60), ("model_attempts", 2)):
+        old_rem = (prev_metrics.get(metric) or {}).get("remaining")
+        new_rem = (fresh_metrics.get(metric) or {}).get("remaining")
+        crossed = old_rem is None or old_rem > threshold
+        if new_rem is not None and new_rem <= threshold and crossed:
+            return True
+    try:
+        elapsed = (
+            datetime.fromisoformat(fresh["now"]) - datetime.fromisoformat(prev["now"])
+        ).total_seconds()
+    except (KeyError, TypeError, ValueError):
+        return True
+    return elapsed >= interval_seconds
 
 
 class AgentLoop:
@@ -119,7 +151,12 @@ class AgentLoop:
                         tx, activity_id, plan_reading.checkpoint_receipt_in(tx, activity_id, state)
                     )
                 return self._stop_in(
-                    tx, activity_id, state, plan_reading.REPEAT_REASON, hold_job=True
+                    tx,
+                    activity_id,
+                    state,
+                    plan_reading.REPEAT_REASON,
+                    hold_job=True,
+                    stop_kind="no_progress",
                 )
             self._save_in(tx, activity_id, state)
             return None
@@ -185,7 +222,7 @@ class AgentLoop:
                 k.diagnostics.note_message_in(tx, aid, index, message, section)
             self._save_in(tx, aid, state)
 
-    async def _decide(self, activity, state, key, settings):
+    async def _decide(self, activity, state, key, settings, *, force_runtime_refresh: bool = False):
         k, aid, kind = self.kernel, activity["id"], activity["kind"]
         history = k.db.rows(
             "SELECT status,response,retry_at,(SELECT json_extract(data,'$.plugin_offer') "
@@ -222,8 +259,10 @@ class AgentLoop:
             if history and frozen_offer(previous) != frozen:
                 self._restart_decision(aid, state, history[0]["retry_at"])
                 return False
-            self._update_runtime_header(activity, state, key)
-            if kind != k.consolidation.kind:
+            self._update_runtime_header(
+                activity, state, key, settings, force_refresh=force_runtime_refresh
+            )
+            if kind != k.consolidation.kind and not history:
                 system = state["messages"][0]
                 prefix, marker, _ = system["content"].partition("\n可用能力：\n")
                 if marker and system["content"] != prefix + marker + offer["instructions"]:
@@ -250,6 +289,25 @@ class AgentLoop:
                     before_attempt=lambda: k.plugins.assert_offer(kind, loaded, frozen, aid),
                 )
             except PluginOfferChanged:
+                return False
+            except ModelOutputTruncated:
+                with k.db.transaction() as tx:
+                    updated = k.tool_history.compact_in(tx, aid, state)
+                    if updated is None:
+                        raise
+                    updated["decision"] = state["decision"] + 1
+                    self._save_in(tx, aid, updated)
+                    info = updated["tool_compaction"]
+                    audit(tx, "context.tools_compacted", aid, info, timestamp(k.clock.now()))
+                    index = info["index"]
+                    k.diagnostics.note_message_in(
+                        tx,
+                        aid,
+                        index,
+                        Message.model_validate(updated["messages"][index]),
+                        "compacted_tools",
+                    )
+                state.update(updated)
                 return False
             except (ModelInputTooLarge, BudgetExceeded) as exc:
                 if isinstance(exc, BudgetExceeded) and (
@@ -287,7 +345,15 @@ class AgentLoop:
         self._save(aid, state)
         return True
 
-    def _update_runtime_header(self, activity: dict, state: dict, key: str) -> None:
+    def _update_runtime_header(
+        self,
+        activity: dict,
+        state: dict,
+        key: str,
+        settings: ExecutionSettings | None = None,
+        *,
+        force_refresh: bool = False,
+    ) -> None:
         k = self.kernel
         if k.db.rows(
             "SELECT 1 FROM model_calls WHERE activity_id=? AND request_key=?", (activity["id"], key)
@@ -306,20 +372,46 @@ class AgentLoop:
                     message["content"] = encode(payload)
                     break
         else:
-            replacement = Message(
-                role="user", content="运行状态资料：\n" + encode(k.context.runtime_state(activity))
-            ).model_dump(mode="json")
-            for index, message in enumerate(state["messages"]):
-                if (
-                    index >= 2
+            fresh_state = k.context.runtime_state(activity)
+            existing_index = next(
+                (
+                    index
+                    for index, message in enumerate(state["messages"])
+                    if index >= 2
                     and message["role"] == "user"
                     and message["content"].startswith("运行状态资料：\n")
-                ):
-                    state["messages"][index] = replacement
-                    k.diagnostics.note_message(
-                        activity["id"], index, Message.model_validate(replacement), "runtime"
+                ),
+                None,
+            )
+            if existing_index is not None and not force_refresh:
+                has_turns = any(
+                    m["role"] in ("assistant", "tool")
+                    for m in state["messages"][existing_index + 1 :]
+                )
+                if has_turns:
+                    interval = (
+                        settings.runtime_refresh_interval_seconds
+                        if settings is not None
+                        else ExecutionSettings().runtime_refresh_interval_seconds
                     )
-                    break
+                    try:
+                        prev_state = json.loads(
+                            state["messages"][existing_index]["content"].split("\n", 1)[1]
+                        )
+                    except (ValueError, IndexError):
+                        prev_state = None
+                    if isinstance(prev_state, dict) and not _runtime_needs_refresh(
+                        prev_state, fresh_state, interval
+                    ):
+                        return
+            replacement = Message(
+                role="user", content="运行状态资料：\n" + encode(fresh_state)
+            ).model_dump(mode="json")
+            if existing_index is not None:
+                state["messages"][existing_index] = replacement
+                k.diagnostics.note_message(
+                    activity["id"], existing_index, Message.model_validate(replacement), "runtime"
+                )
             else:
                 state["messages"].append(replacement)
                 k.diagnostics.note_message(
@@ -354,6 +446,7 @@ class AgentLoop:
         retry_at=None,
         model_wait=None,
         hold_job=False,
+        stop_kind: str | None = None,
     ) -> dict:
         k = self.kernel
         with k.db.transaction() as tx:
@@ -365,10 +458,20 @@ class AgentLoop:
                 retry_at=retry_at,
                 model_wait=model_wait,
                 hold_job=hold_job,
+                stop_kind=stop_kind,
             )
 
     def _stop_in(
-        self, tx, activity_id, state, reason, *, retry_at=None, model_wait=None, hold_job=False
+        self,
+        tx,
+        activity_id,
+        state,
+        reason,
+        *,
+        retry_at=None,
+        model_wait=None,
+        hold_job=False,
+        stop_kind: str | None = None,
     ):
         k = self.kernel
         state["stopped_reason"] = reason
@@ -394,6 +497,8 @@ class AgentLoop:
         result = {"status": status, "reason": reason, "retry_at": retry_at}
         if model_wait:
             result["model_wait"] = model_wait
+        if stop_kind:
+            result["stop_kind"] = stop_kind
         return result
 
     def _begin_refresh(self, activity_id: str, state: dict) -> dict:
@@ -736,6 +841,7 @@ class AgentLoop:
                 k.memory.select_activity_scope_in(tx, activity_id, activity_id)
             state["scope_provenance"] = 1
             self._save(activity_id, state, allow_stale=True)
+        force_runtime_refresh = bool(state and state.get("messages"))
         if not state or (not state.get("messages") and not state.get("refresh_pending")):
             state = {
                 "messages": [],
@@ -801,7 +907,14 @@ class AgentLoop:
                     key = f"{activity_id}:decision:{state['decision']}"
                     self._step(activity_id, root, key, settings)
                     try:
-                        decided = await self._decide(activity, state, key, settings)
+                        decided = await self._decide(
+                            activity,
+                            state,
+                            key,
+                            settings,
+                            force_runtime_refresh=force_runtime_refresh,
+                        )
+                        force_runtime_refresh = False
                     except AudioDecodeError as exc:
                         if activity["kind"] != "chat":
                             raise NotFound(str(exc)) from None
@@ -962,11 +1075,19 @@ class AgentLoop:
                         and exc.metric == "micro_usd"
                     ):
                         return self._stop(activity_id, state, str(exc), model_wait="daily")
+                stop_kind = (
+                    "execution_limit"
+                    if isinstance(exc, BudgetExceeded) and exc.metric in ("steps", "seconds")
+                    else "no_progress"
+                    if isinstance(exc, NoProgress)
+                    else None
+                )
                 return self._stop(
                     activity_id,
                     state,
                     str(exc),
                     hold_job=isinstance(exc, (BudgetExceeded, NoProgress)),
+                    stop_kind=stop_kind,
                 )
             except Exception:
                 with k.db.transaction() as tx:

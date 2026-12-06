@@ -377,6 +377,7 @@ def make_offer(
             and len(row["instructions"]) + len(row["description"]) <= 1800
         ]
         names = [name for row in eager for name in row["tools"]]
+        included_eager: set[str] = set()
         if (
             len(eager) <= 12
             and len(bindings) + len(names) <= 50
@@ -386,6 +387,19 @@ def make_offer(
         ):
             for row in eager:
                 include(row, row["tools"])
+                included_eager.add(row["id"])
+        if directory in inline:
+            already_visible = inline | selected | included_eager
+            discoverable = [
+                row
+                for pid, row in sorted(rows.items())
+                if pid not in already_visible and usable_card(row, inline, rows, directory)
+            ]
+            if 1 <= len(discoverable) <= 12:
+                names_list = "、".join(f"{row['id']}（{row['name']}）" for row in discoverable)
+                sections.append(f"按需技能（{controls['search']}）：{names_list}")
+            elif len(discoverable) > 12:
+                sections.append(f"按需技能共 {len(discoverable)} 项（{controls['search']}）。")
     if grouped_chat and "life__review" in bindings:
         view["grouped_review"] = True
     reading_list = (

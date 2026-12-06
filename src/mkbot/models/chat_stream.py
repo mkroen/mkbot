@@ -124,6 +124,10 @@ class _ToolParts:
         return len(arguments or "")
 
 
+class _OutputTruncated(Exception):
+    pass
+
+
 class _Completion:
     def __init__(self, update: StreamUpdate):
         self.update = update
@@ -195,7 +199,12 @@ class _Completion:
         self.finish = choice.get("finish_reason")
 
     def reply(self):
-        if self.finish != ("tool_calls" if self.calls else "stop"):
+        if self.calls:
+            if self.finish != "tool_calls":
+                raise ValueError("缺少完整的结束原因")
+        elif self.finish == "length":
+            raise _OutputTruncated()
+        elif self.finish != "stop":
             raise ValueError("缺少完整的结束原因")
         calls = []
         for index in range(len(self.calls)):
@@ -224,6 +233,8 @@ async def stream_reply(response: httpx.Response, update: StreamUpdate) -> ModelR
             if data == "[DONE]":
                 return state.reply()
             state.add(json.loads(data))
+    except _OutputTruncated:
+        raise ProviderError("output_truncated", usage=state.usage) from None
     except httpx.TimeoutException:
         raise ProviderError("timeout", usage=state.usage) from None
     except httpx.RequestError:

@@ -4,13 +4,24 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import os
+import re
 from contextlib import suppress
 from importlib.resources import files
 from urllib.parse import urlsplit
 
 from mkbot.assets.web import MAX_WEB_BYTES
 from mkbot.domain.errors import Conflict
+
+logger = logging.getLogger(__name__)
+
+
+def _brief_error(exc: Exception) -> str:
+    line = (str(exc).strip().splitlines() or [""])[0]
+    line = re.sub(r"https?://\S+", "<url>", line)
+    summary = f"{type(exc).__name__}: {line[:140]}" if line else type(exc).__name__
+    return summary
 
 
 class BrowserUnavailable(Conflict):
@@ -63,10 +74,11 @@ class Chromium:
         except BrowserUnavailable:
             self.close()
             raise
-        except Exception:
+        except Exception as exc:
+            logger.warning("打开独立浏览器失败 (channel=%s): %s", channel, _brief_error(exc))
             self.close()
             raise BrowserUnavailable(
-                "无法打开独立浏览器，请核对浏览器安装、起始页和配置目录"
+                f"无法打开独立浏览器，请核对浏览器安装、起始页和配置目录（{_brief_error(exc)}）"
             ) from None
 
     def check(self):
@@ -86,8 +98,11 @@ class Chromium:
             if self.binding:
                 self.binding = (self.page.url, self.binding[1], self.binding[2])
             return self.page.url
-        except Exception:
-            raise BrowserUnavailable("页面跳转失败或超时，请核对网址和网络连接") from None
+        except Exception as exc:
+            logger.warning("浏览器页面跳转失败: %s", _brief_error(exc))
+            raise BrowserUnavailable(
+                f"页面跳转失败或超时，请核对网址和网络连接（{_brief_error(exc)}）"
+            ) from None
 
     def go_back(self, authorize):
         self.check()

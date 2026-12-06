@@ -283,12 +283,6 @@ class ContextBuilder:
             Message(role="system", content=system),
             Message(role="user", content=activity["goal"]),
         ]
-        messages.append(
-            Message(
-                role="user",
-                content="运行状态资料：\n" + encode(self.runtime_state(activity)),
-            )
-        )
         subjects = []
         if contact:
             messages.append(
@@ -329,6 +323,7 @@ class ContextBuilder:
             messages.append(Message(role="user", content=QUESTIONS + encode(questions)))
         memory_position = len(messages)
         memory_messages = None
+        runtime_added = False
         query = incoming_query or activity["goal"]
         if activity["conversation_id"]:
             internal = bool(
@@ -576,6 +571,14 @@ class ContextBuilder:
                             and file.get("id") not in selected_ids
                         ):
                             file["model_access"] = "metadata"
+                    # 聊天活动中把运行状态放在历史/记忆之后、最新记录之前，兼顾缓存与收尾。
+                    messages.append(
+                        Message(
+                            role="user",
+                            content="运行状态资料：\n" + encode(self.runtime_state(activity)),
+                        )
+                    )
+                    runtime_added = True
                     messages.append(
                         Message(role="user", content=chat_media.RECORDS + encode(records))
                     )
@@ -620,6 +623,14 @@ class ContextBuilder:
         elif pending_files := k.reading_list.for_plan(activity):
             messages.append(
                 Message(role="user", content=READING_LIST_HEADER + encode(pending_files))
+            )
+        # 非聊天活动将运行状态资料放在静态上下文末尾，避免后续更新击穿前缀 KV Cache。
+        if not runtime_added:
+            messages.append(
+                Message(
+                    role="user",
+                    content="运行状态资料：\n" + encode(self.runtime_state(activity)),
+                )
             )
         persona_text = f"角色配置（版本 {persona['revision']}）：\n{encode(persona['content'])}\n"
         capabilities_text = "可用能力：\n" + k.plugins.instructions(

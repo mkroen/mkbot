@@ -96,7 +96,7 @@ class ModelCircuits:
                 (provider, operation),
             )
             return
-        if error in ("invalid_request", "context_invalidated"):
+        if error in ("invalid_request", "context_invalidated", "output_truncated"):
             return
         tx.execute(
             "INSERT INTO model_circuits(provider,operation,failures) VALUES(?,?,1) "
