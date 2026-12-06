@@ -196,7 +196,19 @@ class Outreach:
                 ).fetchone():
                     raise Conflict("只能选择本轮已提供且配置仍有效的联系对象")
                 selected = {(r["id"], r["revision"]) for r in self.k.memory.references(activity_id)}
-                if not all((r.id, r.revision) in selected for r in request.memories):
+                created_here = {
+                    (r[0], r[1])
+                    for r in tx.execute(
+                        "SELECT DISTINCT m.id, m.revision FROM memories m "
+                        "JOIN memory_evidence e ON e.memory_id=m.id "
+                        "JOIN tool_calls t ON e.source_id='tool:'||t.id "
+                        "WHERE t.activity_id=? AND m.status='active'",
+                        (activity_id,),
+                    )
+                }
+                if not all(
+                    (r.id, r.revision) in (selected | created_here) for r in request.memories
+                ):
                     raise Conflict("分享只能引用本轮实际读取的资料版本")
             memories = [r.model_dump() for r in request.memories]
             sources = self._sources(tx, memories, request.conversation_id)

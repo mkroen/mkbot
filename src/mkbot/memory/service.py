@@ -459,6 +459,9 @@ class MemoryService:
         if not operator:
             self.lifecycle.check_admission(tx, activity_id)
         roots, parents, scope_parents, use_scopes, disclosure_scopes = {}, [], [], [], []
+        explicit_disclosure_scopes: list[list[str]] = []
+        context_use_scopes: list[list[str]] = []
+        context_disclosure_scopes: list[list[str]] = []
         source_roles = {}
 
         def register(source, role):
@@ -484,6 +487,8 @@ class MemoryService:
                     raise Conflict("历史记忆已退出当前资料，不能作为新事实依据")
                 use_scopes.append(parent["use_scope"])
                 disclosure_scopes.append(parent["disclosure_scope"])
+                context_use_scopes.append(parent["use_scope"])
+                context_disclosure_scopes.append(parent["disclosure_scope"])
                 scope_parents.append(parent)
                 register(self._scope_dependency(tx, parent, memory_id), "scope")
         reading_refs = [ref[5:] for ref in refs if ref.startswith("tool:")]
@@ -517,11 +522,14 @@ class MemoryService:
                 disclosure_scopes.append(parent["disclosure_scope"])
                 explicit = ref in proposal.source_refs and parent["id"] not in scope_only_ids
                 if not explicit:
+                    context_use_scopes.append(parent["use_scope"])
+                    context_disclosure_scopes.append(parent["disclosure_scope"])
                     scope_parents.append(parent)
                     if parent["id"] in scope_only_ids:
                         register(self._scope_dependency(tx, parent, memory_id), "scope")
                         continue
                 else:
+                    explicit_disclosure_scopes.append(parent["disclosure_scope"])
                     parents.append(parent)
                 for root in parent["source_refs"]:
                     register(
@@ -538,14 +546,32 @@ class MemoryService:
                 disclosure_scopes.append(source["disclosure_scope"])
                 if explicit and source["independent"]:
                     explicit_evidence.add(ref)
-        inherited_use = intersection(use_scopes)
-        if audience == "@self" and allows(inherited_use, "@self"):
-            # @self 不向外表达；已经允许内部理解的资料可收紧为仅内部保存。
-            disclosure_scopes = [
-                ["*"] if "*" in scope else sorted(set(scope) | {"@self"})
-                for scope in disclosure_scopes
-            ]
-        inherited_disclosure = intersection(disclosure_scopes)
+                    explicit_disclosure_scopes.append(source["disclosure_scope"])
+                else:
+                    context_use_scopes.append(source["use_scope"])
+                    context_disclosure_scopes.append(source["disclosure_scope"])
+        public_self_web = (
+            audience == "@self"
+            and self.settings().share_autonomous_web_memories
+            and bool(explicit_disclosure_scopes)
+            and all(scope == ["*"] for scope in explicit_disclosure_scopes)
+            and all(
+                set(scope) <= {"*", "@self"}
+                for scope in context_use_scopes + context_disclosure_scopes
+            )
+        )
+        if public_self_web:
+            inherited_use = ["*"]
+            inherited_disclosure = ["*"]
+        else:
+            inherited_use = intersection(use_scopes)
+            if audience == "@self" and allows(inherited_use, "@self"):
+                # @self 不向外表达；已经允许内部理解的资料可收紧为仅内部保存。
+                disclosure_scopes = [
+                    ["*"] if "*" in scope else sorted(set(scope) | {"@self"})
+                    for scope in disclosure_scopes
+                ]
+            inherited_disclosure = intersection(disclosure_scopes)
         use_scope = proposal.use_scope or inherited_use
         disclosure_scope = proposal.disclosure_scope or inherited_disclosure
         if not subset(use_scope, inherited_use) or not subset(

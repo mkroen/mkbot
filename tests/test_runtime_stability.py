@@ -538,6 +538,10 @@ def test_autonomous_public_web_tool_memory_can_be_shared_while_private_chat_stay
         k.memory.select_sources(idle["id"], ["tool:web-idle-1"])
         k.memory.select_sources(priv["id"], ["tool:web-priv-1"])
 
+        # Simulate real idle context: activity:<id> (@self) is attached to activity_sources!
+        with k.db.transaction() as tx:
+            k.memory.select_activity_scope_in(tx, idle["id"], idle["id"])
+
         mem = k.memory.propose(
             MemoryProposal(
                 kind="experience",
@@ -550,6 +554,37 @@ def test_autonomous_public_web_tool_memory_can_be_shared_while_private_chat_stay
         )
         assert mem["disclosure_scope"] == ["*"]
         assert k.memory._usable(mem, "tencent:101:private:USER_1") is True
+
+        # Same idle activity can immediately propose outreach share citing the new memory!
+        from mkbot.runtime.outreach_contracts import ContactPolicy, OutreachProposal
+
+        with k.db.transaction() as tx:
+            tx.execute(
+                "INSERT INTO channel_routes VALUES('tencent:101:private:USER_1',"
+                "'tencent','101','private','USER_1')"
+            )
+        setting(k, "outreach", enabled=True)
+        k.outreach.edit_target(
+            "tencent:101:private:USER_1",
+            ContactPolicy(
+                expected_revision=0,
+                enabled=True,
+                label="伙伴",
+                allow_shares=True,
+            ),
+        )
+        k.outreach.catalog(idle["id"])
+        proposal = k.outreach.propose(
+            OutreachProposal(
+                conversation_id="tencent:101:private:USER_1",
+                kind="share",
+                memories=[{"id": mem["id"], "revision": mem["revision"]}],
+                rationale="刚刷到超有趣的视频想分享给伙伴",
+            ),
+            activity_id=idle["id"],
+            key="share-1",
+        )
+        assert proposal["status"] == "waiting"
 
         with pytest.raises(Conflict, match="扩大来源范围"):
             k.memory.propose(
