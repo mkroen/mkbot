@@ -1,11 +1,12 @@
-"""腾讯官方 QQ Bot 的来信和被动文字回复。OpenID 始终属于当前 AppID。"""
+"""腾讯官方 QQ Bot 的来信、被动/主动文字与图片回复。OpenID 始终属于当前 AppID。"""
 
 import asyncio
+import base64
 import hashlib
 import json
 import os
 import re
-from datetime import datetime
+from datetime import datetime, timedelta
 from time import monotonic
 from typing import Literal
 from urllib.parse import urlsplit
@@ -13,10 +14,12 @@ from urllib.parse import urlsplit
 import httpx
 from pydantic import Field, field_validator, model_validator
 
+from mkbot.assets.service import MAX_IMAGES
 from mkbot.channels.media import origin
 from mkbot.domain.errors import AdmissionDenied, Conflict, ContextInvalidated, NotFound
 from mkbot.domain.models import InboundEvent, StrictModel
 from mkbot.runtime.chat_batches import reply_event_ids_in
+from mkbot.runtime.clock import timestamp
 from mkbot.storage.database import encode
 from mkbot_channel_tencent import evidence
 from mkbot_channel_tencent import media as tencent_media
@@ -24,6 +27,10 @@ from mkbot_channel_tencent.gateway import INTENT_GROUP_AND_C2C, TencentGateway
 
 API_BASE = "https://api.bot.qq.com"
 TOKEN_URL = "https://bots.qq.com/app/getAppAccessToken"
+PASSIVE_REPLY_LIMIT = 4
+PASSIVE_DIRECT_WINDOW_PRIVATE = timedelta(minutes=55)
+PASSIVE_CACHE_WINDOW_PRIVATE = timedelta(minutes=30)
+PASSIVE_CACHE_WINDOW_GROUP = timedelta(minutes=5)
 
 
 class TencentSettings(StrictModel):
@@ -69,7 +76,7 @@ class TencentChannel:
     title = "腾讯官方 QQ Bot"
     settings_type = TencentSettings
     receives = ("text", "image", "audio", "pdf")
-    sends = ("text",)
+    sends = ("text", "image")
     status_path = "/api/channels/tencent"
 
     def __init__(self, kernel):
@@ -293,30 +300,112 @@ class TencentChannel:
                     raise Conflict("腾讯账号配置已变化，请刷新")
                 return evidence.connection_checks(tx, cfg)["credential"]
 
-    def _bind(self, tx, row, route):
-        if not row["activity_id"]:
-            raise ValueError("腾讯文字回复需要绑定一条已审阅的原消息")
-        ids = reply_event_ids_in(tx, row["activity_id"])
-        match = tx.execute(
-            "SELECT e.event_id,e.message_id FROM json_each(?) j JOIN tencent_messages e "
-            "ON e.event_id=j.value AND e.route=? ORDER BY j.key LIMIT 1",
-            (encode(ids), route),
+    def _allocate_passive_seq(self, tx, delivery_id, event_id, route, *, max_replies=None):
+        existing = tx.execute(
+            "SELECT m.message_id,r.seq FROM tencent_replies r JOIN tencent_messages m "
+            "ON m.event_id=r.event_id WHERE r.delivery_id=? AND m.route=?",
+            (delivery_id, route),
         ).fetchone()
-        if not match:
-            raise ValueError("这次投递没有可供被动回复的腾讯来信")
+        if existing:
+            return existing["message_id"], existing["seq"]
+        used = tx.execute(
+            "SELECT coalesce(max(seq),0) FROM tencent_replies WHERE event_id=?",
+            (event_id,),
+        ).fetchone()[0]
+        if max_replies is not None and used >= max_replies:
+            return None
         tx.execute(
-            "INSERT OR IGNORE INTO tencent_replies SELECT ?,?,coalesce(max(seq),0)+1 "
-            "FROM tencent_replies WHERE event_id=?",
-            (row["id"], match["event_id"], match["event_id"]),
+            "INSERT OR IGNORE INTO tencent_replies VALUES(?,?,?)",
+            (delivery_id, event_id, used + 1),
         )
         bound = tx.execute(
             "SELECT m.message_id,r.seq FROM tencent_replies r JOIN tencent_messages m "
             "ON m.event_id=r.event_id WHERE r.delivery_id=? AND m.route=?",
-            (row["id"], route),
+            (delivery_id, route),
         ).fetchone()
         if not bound:
             raise Conflict("原投递无法定位腾讯来信")
         return bound["message_id"], bound["seq"]
+
+    def _bind(self, tx, row, route, *, kind="private", allow_fallback=False):
+        if not row["activity_id"]:
+            raise ValueError("腾讯回复需要绑定一条已审阅的原消息")
+        ids = reply_event_ids_in(tx, row["activity_id"])
+        match = tx.execute(
+            "SELECT m.event_id,m.message_id,e.received_at FROM json_each(?) j "
+            "JOIN tencent_messages m ON m.event_id=j.value AND m.route=? "
+            "JOIN events e ON e.id=m.event_id ORDER BY j.key LIMIT 1",
+            (encode(ids), route),
+        ).fetchone()
+        if not match:
+            raise ValueError("这次投递没有可供被动回复的腾讯来信")
+        if allow_fallback:
+            window = (
+                PASSIVE_DIRECT_WINDOW_PRIVATE if kind == "private" else PASSIVE_CACHE_WINDOW_GROUP
+            )
+            cutoff = timestamp(self.k.clock.now() - window)
+            if match["received_at"] < cutoff:
+                return None
+            return self._allocate_passive_seq(
+                tx,
+                row["id"],
+                match["event_id"],
+                route,
+                max_replies=PASSIVE_REPLY_LIMIT,
+            )
+        return self._allocate_passive_seq(tx, row["id"], match["event_id"], route)
+
+    def _bind_recent(self, tx, row, route, *, kind="private"):
+        """对齐官方 openclaw-qqbot：单聊 30 分钟 / 群聊 5 分钟内优先复用未满 4 次的最近 msg_id。"""
+        window = PASSIVE_CACHE_WINDOW_PRIVATE if kind == "private" else PASSIVE_CACHE_WINDOW_GROUP
+        cutoff = timestamp(self.k.clock.now() - window)
+        match = tx.execute(
+            "SELECT m.event_id,m.message_id FROM tencent_messages m "
+            "JOIN events e ON e.id=m.event_id "
+            "WHERE m.route=? AND e.received_at>=? "
+            "AND (SELECT coalesce(max(r.seq),0) FROM tencent_replies r "
+            "WHERE r.event_id=m.event_id)<? "
+            "ORDER BY e.received_at DESC,m.rowid DESC LIMIT 1",
+            (route, cutoff, PASSIVE_REPLY_LIMIT),
+        ).fetchone()
+        if not match:
+            return None
+        return self._allocate_passive_seq(
+            tx,
+            row["id"],
+            match["event_id"],
+            route,
+            max_replies=PASSIVE_REPLY_LIMIT,
+        )
+
+    async def _upload_image(self, client, token, kind, peer, data: bytes) -> str:
+        resp = await client.post(
+            f"{API_BASE}/v2/{kind}/{peer}/files",
+            json={
+                "file_type": 1,
+                "file_data": base64.b64encode(data).decode("ascii"),
+                "srv_send_msg": False,
+            },
+            headers={"Authorization": "QQBot " + token},
+        )
+        if resp.status_code in (401, 403):
+            self.token = None
+            raise PermissionError(f"腾讯拒绝上传图片（HTTP {resp.status_code}）")
+        if not resp.is_success:
+            code = None
+            try:
+                body = resp.json()
+                if isinstance(body, dict) and isinstance(body.get("code"), int):
+                    code = body["code"]
+            except ValueError:
+                pass
+            suffix = f"，错误码 {code}" if code is not None else ""
+            raise ValueError(f"腾讯图片上传失败（HTTP {resp.status_code}{suffix}）")
+        body = resp.json()
+        file_info = body.get("file_info") if isinstance(body, dict) else None
+        if not isinstance(file_info, str) or not file_info.strip():
+            raise ValueError("腾讯未返回有效的图片 file_info")
+        return file_info
 
     async def dispatch_once(self):
         async with self.lock:
@@ -359,34 +448,60 @@ class TencentChannel:
                     return None
                 self.wait_reason = ""
                 send = {}
+                images: list[bytes] = []
+                text_body = ""
                 error = ""
                 proactive = False
 
                 def bind(tx, row, work):
-                    nonlocal error, proactive
+                    nonlocal error, proactive, text_body
                     try:
                         payload = json.loads(row["payload"])
-                        if (
-                            payload.get("attachments")
-                            or not isinstance(payload.get("text"), str)
-                            or not payload["text"].strip()
-                        ):
-                            raise ValueError("腾讯适配器当前只能发送文字消息")
+                        raw_text = payload.get("text", "")
+                        if raw_text is not None and not isinstance(raw_text, str):
+                            raise ValueError("腾讯消息文本格式无效")
+                        text_body = (raw_text or "").strip()
+                        attachments = payload.get("attachments") or []
+                        if attachments:
+                            if not row["activity_id"] or len(attachments) > MAX_IMAGES:
+                                raise ValueError("附件需要本次活动的来源，单条消息最多四张图片")
+                            allowed = self.k.assets.reply_attachments(
+                                row["activity_id"], item["route"]
+                            )
+                            if attachments != allowed:
+                                raise ContextInvalidated("待投递图片与本次活动的附件回执不符")
+                            for att in allowed:
+                                images.append(self.k.assets.read(att["id"], item["route"]))
+                        if not text_body and not images:
+                            raise ValueError("腾讯消息缺少可投递的文字或图片")
+                        bound = None
                         if item["request_id"]:
                             if not cfg.allow_outreach:
                                 raise ValueError("腾讯渠道未启用主动消息发送")
-                            proactive = True
-                            send.update(msg_type=0, content=payload["text"])
-                            return
-                        try:
-                            mid, seq = self._bind(tx, row, item["route"])
-                        except ValueError:
-                            if cfg.allow_outreach:
+                            bound = self._bind_recent(tx, row, item["route"], kind=item["kind"])
+                            if bound is None:
                                 proactive = True
-                                send.update(msg_type=0, content=payload["text"])
-                                return
-                            raise
-                        send.update(msg_type=0, content=payload["text"], msg_id=mid, msg_seq=seq)
+                        else:
+                            try:
+                                bound = self._bind(
+                                    tx,
+                                    row,
+                                    item["route"],
+                                    kind=item["kind"],
+                                    allow_fallback=cfg.allow_outreach,
+                                )
+                            except ValueError:
+                                if not cfg.allow_outreach:
+                                    raise
+                                bound = self._bind_recent(tx, row, item["route"], kind=item["kind"])
+                            if bound is None:
+                                if not cfg.allow_outreach:
+                                    raise ValueError("这次投递没有可供被动回复的腾讯来信")
+                                proactive = True
+                        if not images:
+                            send.update(msg_type=0, content=payload["text"])
+                        if bound is not None:
+                            send.update(msg_id=bound[0], msg_seq=bound[1])
                     except ValueError as exc:
                         error = str(exc)
 
@@ -403,12 +518,108 @@ class TencentChannel:
                 if error:
                     return settle("failed", error=error)
                 kind = "groups" if item["kind"] == "group" else "users"
+                peer = openid(item["peer"])
+                msg_url = f"{API_BASE}/v2/{kind}/{peer}/messages"
+                headers = {"Authorization": "QQBot " + token}
+
+                async def post_with_fallback(body: dict):
+                    nonlocal proactive
+                    resp = await client.post(msg_url, json=body, headers=headers)
+                    if resp.status_code == 400 and "msg_id" in body and cfg.allow_outreach:
+                        # 被动 msg_id 在平台侧过期或超限时，无感降级为主动消息重试一次。
+                        fallback_body = {
+                            k: v for k, v in body.items() if k not in ("msg_id", "msg_seq")
+                        }
+                        retry = await client.post(msg_url, json=fallback_body, headers=headers)
+                        if retry.is_success:
+                            proactive = True
+                            with self.k.db.transaction() as tx:
+                                tx.execute(
+                                    "DELETE FROM tencent_replies WHERE delivery_id=?",
+                                    (item["id"],),
+                                )
+                            return retry, fallback_body
+                        return retry, fallback_body
+                    return resp, body
+
                 try:
-                    reply = await client.post(
-                        f"{API_BASE}/v2/{kind}/{openid(item['peer'])}/messages",
-                        json=send,
-                        headers={"Authorization": "QQBot " + token},
-                    )
+                    if images:
+                        last_result = None
+                        last_body = None
+                        sent_ids: list[str] = []
+                        for idx, img_bytes in enumerate(images):
+                            file_info = await self._upload_image(
+                                client, token, kind, peer, img_bytes
+                            )
+                            img_body: dict = {
+                                "msg_type": 7,
+                                "content": text_body if idx == 0 else "",
+                                "media": {"file_info": file_info},
+                            }
+                            if not proactive and "msg_id" in send:
+                                seq = send["msg_seq"] + idx
+                                if seq <= PASSIVE_REPLY_LIMIT or not cfg.allow_outreach:
+                                    img_body["msg_id"] = send["msg_id"]
+                                    img_body["msg_seq"] = seq
+                                else:
+                                    proactive = True
+                            reply, used_body = await post_with_fallback(img_body)
+                            if reply.status_code in (401, 403):
+                                self.token = None
+                                return settle(
+                                    "failed" if not sent_ids else "unknown",
+                                    error=f"腾讯拒绝本次图片消息（HTTP {reply.status_code}）",
+                                )
+                            if reply.status_code in (400, 429):
+                                code = None
+                                try:
+                                    err_body = reply.json()
+                                    if isinstance(err_body, dict) and isinstance(
+                                        err_body.get("code"), int
+                                    ):
+                                        code = err_body["code"]
+                                except ValueError:
+                                    pass
+                                suffix = f"，错误码 {code}" if code is not None else ""
+                                return settle(
+                                    "failed" if not sent_ids else "unknown",
+                                    error=f"腾讯未受理本次消息（HTTP {reply.status_code}{suffix}）",
+                                )
+                            if not reply.is_success:
+                                return settle(
+                                    "unknown",
+                                    error=f"平台返回 HTTP {reply.status_code}，需核对原发送",
+                                )
+                            parsed = reply.json()
+                            if (
+                                not isinstance(parsed, dict)
+                                or not isinstance(parsed.get("id"), str)
+                                or not parsed["id"].strip()
+                                or len(parsed["id"]) > 512
+                            ):
+                                raise ValueError("缺少消息编号")
+                            sent_ids.append(parsed["id"])
+                            last_result = parsed
+                            last_body = used_body
+                        receipt = (
+                            {
+                                "channel": "tencent",
+                                "message_id": last_result["id"],
+                                "proactive": True,
+                                **({"message_ids": sent_ids} if len(sent_ids) > 1 else {}),
+                            }
+                            if proactive or "msg_id" not in (last_body or {})
+                            else {
+                                "channel": "tencent",
+                                "message_id": last_result["id"],
+                                "reply_to": send["msg_id"],
+                                "seq": send["msg_seq"],
+                                **({"message_ids": sent_ids} if len(sent_ids) > 1 else {}),
+                            }
+                        )
+                        return settle("sent", origin="tencent_api", receipt=receipt)
+
+                    reply, used_body = await post_with_fallback(send)
                     if reply.status_code in (401, 403):
                         self.token = None
                         return settle(
@@ -441,19 +652,25 @@ class TencentChannel:
                         raise ValueError("缺少消息编号")
                     receipt = (
                         {"channel": "tencent", "message_id": result["id"], "proactive": True}
-                        if proactive
+                        if proactive or "msg_id" not in used_body
                         else {
                             "channel": "tencent",
                             "message_id": result["id"],
-                            "reply_to": send["msg_id"],
-                            "seq": send["msg_seq"],
+                            "reply_to": used_body["msg_id"],
+                            "seq": used_body["msg_seq"],
                         }
                     )
                     return settle("sent", origin="tencent_api", receipt=receipt)
+                except PermissionError as exc:
+                    return settle("failed", error=str(exc))
                 except asyncio.CancelledError:
                     settle("unknown", error="等待腾讯回执时中断")
                     raise
-                except (httpx.HTTPError, ValueError):
+                except ValueError as exc:
+                    if images and "图片" in str(exc):
+                        return settle("failed", error=str(exc))
+                    return settle("unknown", error="未取得有效腾讯回执，需核对原发送")
+                except httpx.HTTPError:
                     return settle("unknown", error="未取得有效腾讯回执，需核对原发送")
 
     async def _dispatch_loop(self):
