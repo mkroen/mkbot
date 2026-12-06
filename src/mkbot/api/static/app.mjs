@@ -1,8 +1,10 @@
 import { api, clearBlobCache, getToken, setToken, toast } from "./api.mjs";
 import { mountChatView } from "./chat.mjs";
 import { mountChannelsView, mountLifeView, mountMemoryView, mountPluginsView, mountSettingsView } from "./views.mjs";
+import { mountWatchView } from "./watch.mjs";
 
 const ROUTES = {
+  watch: mountWatchView,
   chat: mountChatView,
   life: mountLifeView,
   memory: mountMemoryView,

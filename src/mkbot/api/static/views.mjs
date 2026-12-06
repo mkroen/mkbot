@@ -100,9 +100,9 @@ export function mountLifeView(container) {
       const load = Math.round(state.social_load ?? 0);
 
       const urlInput = h("input", { type: "url", value: browser.url || "", placeholder: "https://example.com" });
-      const shotImg = h("img", { class: "browser-shot hidden", alt: "浏览器实时画面" });
+      const shotImg = h("img", { class: "browser-shot hidden", alt: "浏览器实时画面（只读）" });
       if (browser.state === "ready" && browser.url) {
-        fetchBlobUrl(`/api/browser/screenshot?t=${Date.now()}`, { cacheKey: null })
+        fetchBlobUrl(`/api/browser/preview?t=${Date.now()}`, { cacheKey: null })
           .then((u) => { shotImg.src = u; shotImg.classList.remove("hidden"); })
           .catch(() => {});
       }

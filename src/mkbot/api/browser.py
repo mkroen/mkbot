@@ -2,7 +2,7 @@
 
 from typing import Annotated
 
-from fastapi import APIRouter, Depends, Query
+from fastapi import APIRouter, Depends, HTTPException, Query
 from fastapi.responses import Response
 
 from mkbot.browser.service import (
@@ -44,6 +44,20 @@ def create_browser_router(kernel_dependency):
     @router.post("/observe")
     async def observe(k: KernelDependency):
         return await k.browser.observe()
+
+    @router.get("/preview")
+    async def preview(
+        k: KernelDependency,
+        live: bool = Query(default=True),
+    ):
+        snap = await k.browser.preview_screenshot(live=live)
+        if not snap:
+            raise HTTPException(404, "暂无可预览的浏览器画面")
+        headers = {
+            "Cache-Control": "private, no-store",
+            "X-Preview-Captured-At": snap["captured_at"],
+        }
+        return Response(snap["bytes"], media_type="image/png", headers=headers)
 
     @router.get("/screenshot")
     async def screenshot(

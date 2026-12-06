@@ -123,6 +123,16 @@ class Chromium:
         except Exception:
             raise BrowserUnavailable("浏览器截图失败") from None
 
+    def peek_screenshot(self) -> tuple[bytes, str, str] | None:
+        """只读抓取当前视口截图，不检查或变更控制权，异常时静默返回 None。"""
+        if not self.page or self.page.is_closed():
+            return None
+        try:
+            raw = self.page.screenshot(type="png", full_page=False, timeout=4_000)
+            return raw, self.page.url, (self.page.title() or "")[:180]
+        except Exception:
+            return None
+
     def perform(
         self,
         action,

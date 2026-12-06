@@ -1,0 +1,99 @@
+"""验证只读实时围观页 (/watch)、/api/live 时间线以及零干扰只读浏览器画面 (/api/browser/preview)。"""
+
+from __future__ import annotations
+
+from fastapi.testclient import TestClient
+
+from mkbot.api.app import create_app
+from mkbot.character.journal import JournalWrite
+from mkbot.domain.models import ActivityRequest
+
+PNG_1X1 = (
+    b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01"
+    b"\x08\x06\x00\x00\x00\x1f\x15\xc4\x89\x00\x00\x00\rIDATx\x9cc`\x00\x01"
+    b"\x00\x00\x05\x00\x01\r\n-\xb4\x00\x00\x00\x00IEND\xaeB`\x82"
+)
+
+
+class FakePeekDriver:
+    supports_navigation = True
+
+    def __init__(self):
+        self.page = object()
+        self.binding = None
+        self.peek_calls = 0
+
+    def peek_screenshot(self):
+        self.peek_calls += 1
+        return PNG_1X1, "https://www.bilibili.com/", "哔哩哔哩"
+
+    def close(self):
+        self.page = None
+
+
+def test_watch_page_live_api_and_non_intrusive_preview(tmp_path, clock):
+    token = "test-live-watch-admin-token"
+    headers = {"Authorization": f"Bearer {token}"}
+    with TestClient(create_app(tmp_path, token, clock=clock)) as client:
+        watch = client.get("/watch")
+        assert watch.status_code == 200
+        assert "只读" in watch.text
+        assert "script-src 'self'" in watch.headers["content-security-policy"]
+        assert "onclick=" not in watch.text and "style=" not in watch.text
+
+        for asset in ("watch.mjs", "watch-app.mjs"):
+            r = client.get(f"/static/{asset}")
+            assert r.status_code == 200 and len(r.text) > 100
+
+        assert client.get("/api/live").status_code == 401
+        assert client.get("/api/browser/preview").status_code == 401
+        assert client.get("/api/browser/preview", headers=headers).status_code == 404
+
+        k = client.app.state.kernel
+        k.journal.write(
+            JournalWrite(
+                kind="thought", title="测试冲浪小记", content="刚逛完 B 站和豆瓣，很开心～"
+            )
+        )
+
+        # Simulate an active character activity owning the browser workspace.
+        act = k.activities.create(
+            ActivityRequest(kind="idle", goal="上网冲浪", origin="autonomous")
+        )
+        with k.db.transaction() as tx:
+            tx.execute(
+                "UPDATE browser_workspace SET url=?,audience='@self',owner=?,revision=7,"
+                "state='ready',page_state='ready' WHERE id=1",
+                ("https://www.bilibili.com/", act["id"]),
+            )
+        fake_driver = FakePeekDriver()
+        k.browser.driver = fake_driver
+
+        # Non-intrusive preview must return PNG WITHOUT changing owner or revision!
+        shot = client.get("/api/browser/preview", headers=headers)
+        assert shot.status_code == 200
+        assert shot.headers["content-type"] == "image/png"
+        assert shot.content == PNG_1X1
+        assert fake_driver.peek_calls == 1
+
+        bw = k.browser.status()
+        assert bw["owner"] == act["id"]
+        assert bw["revision"] == 7
+
+        # /api/live reflects character, journal, preview availability, and category filters.
+        live = client.get("/api/live", headers=headers)
+        assert live.status_code == 200
+        body = live.json()
+        assert body["read_only"] is True
+        assert body["browser"]["has_preview"] is True
+        assert body["browser"]["url"] == "https://www.bilibili.com/"
+        assert body["browser"]["title"] == "哔哩哔哩"
+        assert any(
+            item["category"] == "journal" and "测试冲浪小记" in item["title"]
+            for item in body["timeline"]
+        )
+        assert body["stats"]["journals"] == 1
+
+        for cat in ("all", "browse", "journal", "chat", "memory", "activity"):
+            res = client.get(f"/api/live?category={cat}", headers=headers)
+            assert res.status_code == 200, cat

@@ -25,6 +25,7 @@ from mkbot.api.backups import create_backup_router
 from mkbot.api.browser import create_browser_router
 from mkbot.api.channels import create_channel_router
 from mkbot.api.chat import create_chat_router, uploaded_bytes
+from mkbot.api.live import create_live_router
 from mkbot.browser.policy import BrowserSettings
 from mkbot.channels.adapters import installed_adapters
 from mkbot.channels.routes import known_route
@@ -216,6 +217,7 @@ def create_app(
     app.include_router(create_channel_router(kernel, adapters))
     app.include_router(create_browser_router(kernel))
     app.include_router(create_backup_router(kernel))
+    app.include_router(create_live_router(kernel))
 
     job_receipt = TypeAdapter(JobReceipt | DeferredJob)
 
@@ -1144,5 +1146,9 @@ def create_app(
     @app.get("/", include_in_schema=False)
     def index():
         return FileResponse(static / "index.html")
+
+    @app.get("/watch", include_in_schema=False)
+    def watch_page():
+        return FileResponse(static / "watch.html")
 
     return app

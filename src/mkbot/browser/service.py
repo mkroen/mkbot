@@ -129,6 +129,7 @@ class BrowserWorkspace:
         self.closing = False
         self.observation = None
         self.capture_tool = None
+        self._preview: dict | None = None
         with self.db.transaction() as tx:
             tx.execute(
                 "UPDATE browser_workspace SET revision=revision+1,state='detached',"
@@ -406,6 +407,7 @@ class BrowserWorkspace:
                 return self.k.reading.capture_in(tx, context, data)
         guard()
         self.observation = (revision, observation)
+        self._refresh_preview()
         return data | {"revision": revision, "observation": observation}
 
     async def goto(self, context, request: BrowserGoto):
@@ -562,6 +564,7 @@ class BrowserWorkspace:
         except Exception:
             return self._failed_io(request.revision, key, BrowserUnavailable("浏览器连接中断"))
         self._record(key, "succeeded")
+        self._refresh_preview()
         return {"typed": True, "submitted": request.submit, "receipt": key}
 
     async def scroll(self, context, request: BrowserScroll):
@@ -639,6 +642,47 @@ class BrowserWorkspace:
         raw, _, _ = await self._submit(self._take_screenshot, None, revision, request.full_page)
         return raw
 
+    def _refresh_preview(self) -> dict | None:
+        peek = getattr(self.driver, "peek_screenshot", None)
+        if not callable(peek):
+            return self._preview
+        snap = peek()
+        if not snap:
+            return self._preview
+        raw, url, title = snap
+        self._preview = {
+            "bytes": raw,
+            "url": url,
+            "title": title,
+            "captured_at": self._now(),
+        }
+        return self._preview
+
+    def preview_meta(self) -> dict:
+        snap = self._preview
+        if not snap:
+            return {"has_preview": False, "url": None, "title": "", "captured_at": None}
+        return {
+            "has_preview": True,
+            "url": snap["url"],
+            "title": snap["title"],
+            "captured_at": snap["captured_at"],
+        }
+
+    async def preview_screenshot(self, *, live: bool = True) -> dict | None:
+        """只读获取浏览器当前或最近一次页面截图，绝不抢占工作区控制权或修改数据库状态。"""
+        if (
+            live
+            and not self.closing
+            and callable(getattr(self.driver, "peek_screenshot", None))
+            and getattr(self.driver, "page", None) is not None
+        ):
+            try:
+                await asyncio.wait_for(self._submit(self._refresh_preview), timeout=4.5)
+            except Exception:
+                pass
+        return self._preview
+
     def _take_screenshot(self, context, revision, full_page: bool):
         def guard():
             with self.db.read() as tx:
@@ -648,7 +692,15 @@ class BrowserWorkspace:
             self._activate(revision)
         self._require_page(guard())
         try:
-            return self.driver.screenshot(full_page, guard)
+            raw, url, title = self.driver.screenshot(full_page, guard)
+            if not full_page:
+                self._preview = {
+                    "bytes": raw,
+                    "url": url,
+                    "title": title,
+                    "captured_at": self._now(),
+                }
+            return raw, url, title
         except BrowserUnavailable as exc:
             self._offline(revision, str(exc))
             raise
@@ -731,6 +783,7 @@ class BrowserWorkspace:
         except Exception:
             return self._failed_io(request.revision, key, BrowserUnavailable("浏览器连接中断"))
         self._record(key, "succeeded")
+        self._refresh_preview()
         return {"clicked": True, "receipt": key}
 
     def _failed_io(self, revision, key, exc):

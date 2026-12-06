@@ -1,0 +1,31 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>mkbot · 实时围观（只读）</title>
+  <link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+  <div id="auth-gate" class="auth-gate">
+    <form id="login-form" class="auth-card">
+      <div class="brand-badge">mkbot · 只读观察</div>
+      <h1>进入实时围观面板</h1>
+      <p class="muted">输入实例目录 <code>.data/admin-token</code> 中的令牌即可只读查看角色实时状态、时间线与浏览画面（本页不含任何操作按钮）。</p>
+      <label class="field">
+        <span>访问令牌</span>
+        <input id="token-input" type="password" autocomplete="current-password" placeholder="粘贴 admin-token" required>
+      </label>
+      <button type="submit" class="btn btn-primary btn-full">进入只读围观</button>
+      <p id="auth-error" class="error-text hidden"></p>
+    </form>
+  </div>
+
+  <div id="watch-shell" class="watch-shell hidden">
+    <main id="watch-root" class="watch-root"></main>
+  </div>
+
+  <div id="toast-root" class="toast-root" aria-live="polite"></div>
+  <script type="module" src="/static/watch-app.mjs"></script>
+</body>
+</html>
