@@ -97,3 +97,23 @@ def test_watch_page_live_api_and_non_intrusive_preview(tmp_path, clock):
         for cat in ("all", "browse", "journal", "chat", "memory", "activity"):
             res = client.get(f"/api/live?category={cat}", headers=headers)
             assert res.status_code == 200, cat
+
+
+def test_watch_password_grants_readonly_access_only(tmp_path, clock, monkeypatch):
+    monkeypatch.setenv("MKBOT_WATCH_PASSWORD", "pass-only-8")
+    admin_token = "test-admin-token-for-watch-isolation"
+    watch_headers = {"Authorization": "Bearer pass-only-8"}
+    wrong_headers = {"Authorization": "Bearer wrong-pass"}
+
+    with TestClient(create_app(tmp_path, admin_token, clock=clock)) as client:
+        k = client.app.state.kernel
+        k.browser.driver = FakePeekDriver()
+
+        assert client.get("/api/live", headers=wrong_headers).status_code == 401
+        assert client.get("/api/live", headers=watch_headers).status_code == 200
+        assert client.get("/api/browser/preview", headers=watch_headers).status_code == 200
+
+        # Watch password must NEVER unlock admin/write endpoints.
+        assert client.get("/api/status", headers=watch_headers).status_code == 401
+        assert client.get("/api/config/persona", headers=watch_headers).status_code == 401
+        assert client.post("/api/browser/observe", headers=watch_headers).status_code == 401

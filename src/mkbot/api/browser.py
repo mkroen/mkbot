@@ -17,9 +17,10 @@ from mkbot.browser.service import (
 from mkbot.runtime.kernel import Kernel
 
 
-def create_browser_router(kernel_dependency):
+def create_browser_router(kernel_dependency, *, preview_dependency=None):
     router = APIRouter(prefix="/api/browser")
     KernelDependency = Annotated[Kernel, Depends(kernel_dependency)]
+    PreviewDependency = Annotated[Kernel, Depends(preview_dependency or kernel_dependency)]
 
     @router.get("")
     def status(k: KernelDependency):
@@ -47,7 +48,7 @@ def create_browser_router(kernel_dependency):
 
     @router.get("/preview")
     async def preview(
-        k: KernelDependency,
+        k: PreviewDependency,
         live: bool = Query(default=True),
     ):
         snap = await k.browser.preview_screenshot(live=live)

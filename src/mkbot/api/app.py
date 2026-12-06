@@ -1,6 +1,7 @@
 """管理入口仅调用核心服务，不复制状态转换或任务调度逻辑。"""
 
 import asyncio
+import os
 import secrets
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -173,9 +174,19 @@ class MemoryForget(SourceForget):
 
 
 def create_app(
-    data_dir: Path, token: str, *, clock: Clock | None = None, channel_adapters=None
+    data_dir: Path,
+    token: str,
+    *,
+    clock: Clock | None = None,
+    channel_adapters=None,
+    watch_password: str | None = None,
 ) -> FastAPI:
     adapters = tuple(installed_adapters() if channel_adapters is None else channel_adapters)
+    resolved_watch_password = (
+        watch_password
+        if watch_password is not None
+        else (os.environ.get("MKBOT_WATCH_PASSWORD") or "").strip() or None
+    )
 
     def validate(name, content):
         return validate_config(name, content, adapters)
@@ -211,13 +222,30 @@ def create_app(
     async def kernel(request: Request, _: Annotated[None, Depends(authorize)]) -> Kernel:
         return request.app.state.kernel
 
+    async def authorize_watch(
+        credentials: Annotated[HTTPAuthorizationCredentials | None, Depends(bearer)],
+    ) -> None:
+        if credentials is None:
+            raise HTTPException(401, "密码或令牌无效", headers={"WWW-Authenticate": "Bearer"})
+        supplied = credentials.credentials
+        ok = secrets.compare_digest(supplied, token)
+        if not ok and resolved_watch_password:
+            ok = secrets.compare_digest(supplied, resolved_watch_password)
+        if not ok:
+            raise HTTPException(401, "密码或令牌无效", headers={"WWW-Authenticate": "Bearer"})
+
+    async def watch_kernel(
+        request: Request, _: Annotated[None, Depends(authorize_watch)]
+    ) -> Kernel:
+        return request.app.state.kernel
+
     # 保持即时求值，FastAPI 的局部依赖类型不使用 postponed annotations。
     KernelDependency = Annotated[Kernel, Depends(kernel)]
     app.include_router(create_chat_router(kernel))
     app.include_router(create_channel_router(kernel, adapters))
-    app.include_router(create_browser_router(kernel))
+    app.include_router(create_browser_router(kernel, preview_dependency=watch_kernel))
     app.include_router(create_backup_router(kernel))
-    app.include_router(create_live_router(kernel))
+    app.include_router(create_live_router(watch_kernel))
 
     job_receipt = TypeAdapter(JobReceipt | DeferredJob)
 

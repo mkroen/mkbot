@@ -1,6 +1,7 @@
 import { api, getToken, setToken } from "./api.mjs";
 import { mountWatchView } from "./watch.mjs";
 
+const WATCH_STORAGE_KEY = "mkbot_watch_password";
 const authGate = document.getElementById("auth-gate");
 const watchShell = document.getElementById("watch-shell");
 const watchRoot = document.getElementById("watch-root");
@@ -9,6 +10,15 @@ const tokenInput = document.getElementById("token-input");
 const authError = document.getElementById("auth-error");
 
 let cleanup = null;
+
+function savedWatchKey() {
+  return getToken() || localStorage.getItem(WATCH_STORAGE_KEY) || "";
+}
+
+function clearWatchKey() {
+  setToken("");
+  localStorage.removeItem(WATCH_STORAGE_KEY);
+}
 
 function showAuth(message = "") {
   if (cleanup) {
@@ -35,23 +45,30 @@ async function enterWatch() {
 
 loginForm.addEventListener("submit", async (e) => {
   e.preventDefault();
-  setToken(tokenInput.value);
+  const val = tokenInput.value.trim();
+  setToken(val);
   try {
     await enterWatch();
+    localStorage.setItem(WATCH_STORAGE_KEY, val);
     tokenInput.value = "";
   } catch (err) {
-    setToken("");
-    showAuth(err.message || "令牌验证失败");
+    clearWatchKey();
+    showAuth(err.message || "密码验证失败");
   }
 });
 
 window.addEventListener("mkbot:unauthorized", () => {
-  setToken("");
-  showAuth("令牌无效或已失效，请重新输入");
+  clearWatchKey();
+  showAuth("密码无效或已更改，请重新输入");
 });
 
-if (getToken()) {
-  enterWatch().catch(() => showAuth());
+const initial = savedWatchKey();
+if (initial) {
+  setToken(initial);
+  enterWatch().catch(() => {
+    clearWatchKey();
+    showAuth();
+  });
 } else {
   showAuth();
 }
