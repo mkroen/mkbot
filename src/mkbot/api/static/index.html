@@ -3,21 +3,21 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>mkbot · 自主角色工作台</title>
-  <link rel="stylesheet" href="/static/style.css">
+  <title>mkbot · 管理工作台</title>
+  <link rel="stylesheet" href="/static/style.css?v=2">
 </head>
 <body>
   <div id="auth-gate" class="auth-gate">
     <form id="login-form" class="auth-card">
-      <div class="brand-badge">mkbot</div>
-      <h1>连接你的自主角色</h1>
-      <p class="muted">输入实例目录 <code>.data/admin-token</code> 中的管理令牌，开启私聊与生活工作台。</p>
+      <div class="brand-badge">mkbot · 管理后台</div>
+      <h1>登录自主角色工作台</h1>
+      <p class="muted">完整管理后台需输入实例目录 <code>.data/admin-token</code> 中的管理令牌；如仅需只读围观，请直接访问 <code>/live</code>。</p>
       <label class="field">
-        <span>管理令牌 / 围观密码</span>
-        <input id="token-input" type="password" autocomplete="current-password" placeholder="输入管理令牌或只读围观密码" required>
+        <span>管理令牌（或输入围观密码自动跳至 /live）</span>
+        <input id="token-input" type="password" autocomplete="current-password" placeholder="粘贴 admin-token" required>
       </label>
-      <button type="submit" class="btn btn-primary btn-full">进入工作台</button>
-      <p class="small-muted"><a href="/watch" class="watch-ext-link">仅只读围观？直接打开独立实时观察页 →</a></p>
+      <button type="submit" class="btn btn-primary btn-full">进入管理工作台</button>
+      <p class="small-muted"><a href="/live" class="watch-ext-link">仅只读围观？打开 /live 实时观察页 →</a></p>
       <p id="auth-error" class="error-text hidden"></p>
     </form>
   </div>
@@ -32,8 +32,8 @@
         </div>
       </div>
       <nav class="nav-links" aria-label="主导航">
-        <a href="#watch" class="nav-item" data-tab="watch">
-          <span class="nav-icon">👀</span><span>实时围观</span>
+        <a href="/live" target="_blank" rel="noopener noreferrer" class="nav-item">
+          <span class="nav-icon">👀</span><span>实时围观 ↗</span>
         </a>
         <a href="#chat" class="nav-item active" data-tab="chat">
           <span class="nav-icon">💬</span><span>私聊对话</span>
@@ -64,6 +64,6 @@
   </div>
 
   <div id="toast-root" class="toast-root" aria-live="polite"></div>
-  <script type="module" src="/static/app.mjs"></script>
+  <script type="module" src="/static/app.mjs?v=2"></script>
 </body>
 </html>

@@ -9,7 +9,7 @@ from typing import Annotated, Any, Literal
 from urllib.parse import quote
 
 from fastapi import Depends, FastAPI, HTTPException, Query, Request
-from fastapi.responses import FileResponse, JSONResponse, Response
+from fastapi.responses import FileResponse, JSONResponse, RedirectResponse, Response
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from fastapi.staticfiles import StaticFiles
 from pydantic import Field, TypeAdapter
@@ -1172,11 +1172,16 @@ def create_app(
     app.mount("/static", StaticFiles(directory=static), name="static")
 
     @app.get("/", include_in_schema=False)
+    @app.get("/admin", include_in_schema=False)
     def index():
         return FileResponse(static / "index.html")
 
-    @app.get("/watch", include_in_schema=False)
-    def watch_page():
+    @app.get("/live", include_in_schema=False)
+    def live_page():
         return FileResponse(static / "watch.html")
+
+    @app.get("/watch", include_in_schema=False)
+    def watch_redirect():
+        return RedirectResponse(url="/live", status_code=307)
 
     return app

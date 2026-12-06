@@ -35,11 +35,17 @@ def test_watch_page_live_api_and_non_intrusive_preview(tmp_path, clock):
     token = "test-live-watch-admin-token"
     headers = {"Authorization": f"Bearer {token}"}
     with TestClient(create_app(tmp_path, token, clock=clock)) as client:
-        watch = client.get("/watch")
-        assert watch.status_code == 200
-        assert "只读" in watch.text
-        assert "script-src 'self'" in watch.headers["content-security-policy"]
-        assert "onclick=" not in watch.text and "style=" not in watch.text
+        live_page = client.get("/live")
+        assert live_page.status_code == 200
+        assert "只读" in live_page.text
+        assert "script-src 'self'" in live_page.headers["content-security-policy"]
+        assert "onclick=" not in live_page.text and "style=" not in live_page.text
+
+        old_watch = client.get("/watch", follow_redirects=False)
+        assert old_watch.status_code == 307 and old_watch.headers["location"] == "/live"
+
+        admin_page = client.get("/admin")
+        assert admin_page.status_code == 200 and "管理后台" in admin_page.text
 
         for asset in ("watch.mjs", "watch-app.mjs"):
             r = client.get(f"/static/{asset}")

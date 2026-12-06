@@ -1,10 +1,8 @@
 import { api, clearBlobCache, getToken, setToken, toast } from "./api.mjs";
 import { mountChatView } from "./chat.mjs";
 import { mountChannelsView, mountLifeView, mountMemoryView, mountPluginsView, mountSettingsView } from "./views.mjs";
-import { mountWatchView } from "./watch.mjs";
 
 const ROUTES = {
-  watch: mountWatchView,
   chat: mountChatView,
   life: mountLifeView,
   memory: mountMemoryView,
@@ -95,11 +93,11 @@ loginForm.addEventListener("submit", async (e) => {
     if (watchRes.ok) {
       localStorage.setItem("mkbot_watch_password", val);
       setToken(val);
-      window.location.replace("/watch");
+      window.location.replace("/live");
       return;
     }
     setToken("");
-    showAuth("令牌或围观密码无效");
+    showAuth("管理令牌或围观密码无效");
   } catch (err) {
     setToken("");
     showAuth(err.message || "验证失败");
@@ -114,6 +112,10 @@ logoutBtn.addEventListener("click", () => {
 });
 
 window.addEventListener("hashchange", () => {
+  if (window.location.hash === "#watch") {
+    window.location.replace("/live");
+    return;
+  }
   if (!appShell.classList.contains("hidden")) mountCurrentRoute();
 });
 
@@ -122,16 +124,10 @@ window.addEventListener("mkbot:unauthorized", () => {
   showAuth("令牌无效或已失效，请重新输入");
 });
 
-if (getToken()) {
-  enterApp().catch(() => {
-    if (window.location.hash === "#watch" && localStorage.getItem("mkbot_watch_password")) {
-      window.location.replace("/watch");
-      return;
-    }
-    showAuth();
-  });
-} else if (window.location.hash === "#watch" && localStorage.getItem("mkbot_watch_password")) {
-  window.location.replace("/watch");
+if (window.location.hash === "#watch") {
+  window.location.replace("/live");
+} else if (getToken()) {
+  enterApp().catch(() => showAuth());
 } else {
   showAuth();
 }
