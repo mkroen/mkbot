@@ -9,7 +9,8 @@
 - **本地窗口与思考模型适配**：路由新增 `max_context_tokens`（窗口触顶前主动折叠工具历史）与 `include_reasoning_in_history`（按需剥离历史思考链）；白名单支持 `reasoning_budget` / `chat_template_kwargs`；流式 `finish_reason="length"` 归类为 `output_truncated`，不触发熔断并在多轮工具调用时自动折叠重试。
 - **自主调度与鲁棒性**：新增 `scheduler.auto_retire_exhausted_idle`（默认开启），无未决外部副作用的空闲活动耗尽步数/无进展上限时自动归档而不永久阻塞后续独处调度；`life__sleep` 遵守 `keep_awake_until` 人工清醒窗口；按需技能提供精简目录摘要；记忆整理与多模态 JSON 解析兼容 Markdown 代码块；浏览器异常保留脱敏根因摘要。
 - **腾讯官方 QQ Bot WebSocket 与主动私聊**：`mkbot-channel-tencent` 修正正式环境令牌接口为 `https://bots.qq.com/app/getAppAccessToken`，新增官方 WebSocket Gateway 接入模式（`transport: "websocket"`，免公网域名回调，支持心跳/重连/续传及 `FRIEND_ADD` / `C2C_MSG_RECEIVE` 路由注册），并支持在 `allow_outreach: true` 下向已授权 C2C 联系人发送主动私聊消息（不带 `msg_id`）。
-- **只读实时围观与零干扰浏览镜像**：新增只读接口 `GET /api/live` 与 `GET /api/browser/preview`（绝不抢占角色浏览器控制权或修改工作区版本），并在 Web 工作台新增「👀 实时围观」标签页与独立纯只读页 `/watch`，支持 3 秒自动刷新角色实时状态、浏览画面截图、网页正文摘录、最近浏览足迹与分类时间线。
+- **只读实时围观与零干扰浏览镜像**：新增只读接口 `GET /api/live` 与 `GET /api/browser/preview`（绝不抢占角色浏览器控制权或修改工作区版本），分离独立只读围观页 `/live` 与完整管理工作台 `/admin`，支持可选环境变量 `MKBOT_WATCH_PASSWORD` / `MKBOT_ADMIN_PASSWORD` 与 3 秒自动刷新状态、浏览画面截图、网页正文摘录、浏览足迹与分类时间线。
+- **自主冲浪公网见闻分享**：`memory.share_autonomous_web_memories`（默认开启）允许角色将自主独处期间浏览公开网页（`browser__*`）所沉淀的记忆用于 `outreach` 跨会话分享，私聊内工具与消息仍严格按原会话隔离。
 
 ## 0.2.0a1
 

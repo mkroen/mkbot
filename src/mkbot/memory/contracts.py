@@ -32,6 +32,7 @@ class MemorySettings(StrictModel):
     context_max_items: int = Field(default=12, ge=1, le=100)
     context_max_chars: int = Field(default=12000, ge=100, le=50000)
     share_group_memories: bool = True
+    share_autonomous_web_memories: bool = True
 
 
 class MemoryRef(StrictModel):

@@ -259,7 +259,21 @@ class MemoryService:
                 ).fetchone()
                 if not tool or tool["status"] != "succeeded" or tool["evidence_kind"] == "none":
                     raise NotFound("没有成功的工具回执作为来源")
-                scope = [tool["conversation_id"] or "@self"]
+                public_web_tools = (
+                    "browser__goto",
+                    "browser__search",
+                    "browser__scroll",
+                    "browser__back",
+                    "browser__observe",
+                    "browser__capture",
+                )
+                scope = (
+                    ["*"]
+                    if tool["conversation_id"] is None
+                    and tool["tool"] in public_web_tools
+                    and self.settings().share_autonomous_web_memories
+                    else [tool["conversation_id"] or "@self"]
+                )
                 reporter = "self"
                 if tool["tool"] in ("reader__read", "reader__cite"):
                     # 每段保有自己的原文定位；同一份文件仍只构成一个独立来源。

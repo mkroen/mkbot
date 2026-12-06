@@ -460,3 +460,107 @@ def test_chromium_error_preserves_sanitized_cause(tmp_path, monkeypatch):
     assert "无法打开独立浏览器" in msg
     assert "RuntimeError" in msg
     assert "token=abc" not in msg
+
+
+def test_autonomous_public_web_tool_memory_can_be_shared_while_private_chat_stays_scoped(
+    tmp_path, clock
+):
+    """自主公网冲浪的 browser 工具回执允许跨会话分享，私聊内浏览器回执仍严格隔离。"""
+    from mkbot.domain.errors import Conflict
+    from mkbot.domain.models import ActivityRequest
+    from mkbot.memory.contracts import MemoryProposal
+    from mkbot.runtime.kernel import Kernel
+
+    k = Kernel(tmp_path, clock)
+    try:
+        idle = k.activities.create(
+            ActivityRequest(kind="idle", goal="逛逛 B 站", origin="autonomous")
+        )
+        priv = k.activities.create(
+            ActivityRequest(
+                kind="chat", goal="帮查网页", origin="user", conversation_id="chat:alice"
+            )
+        )
+        k.activities.claim(idle["id"])
+        k.activities.claim(priv["id"])
+        now = clock.now().isoformat()
+        with k.db.transaction() as tx:
+            tx.execute(
+                "INSERT INTO work(id,activity_id,kind,status,detail,started_at,finished_at) "
+                "VALUES(?,?,?,?,?,?,?)",
+                ("w-idle-1", idle["id"], "tool", "completed", "", now, now),
+            )
+            tx.execute(
+                "INSERT INTO work(id,activity_id,kind,status,detail,started_at,finished_at) "
+                "VALUES(?,?,?,?,?,?,?)",
+                ("w-priv-1", priv["id"], "tool", "completed", "", now, now),
+            )
+            tx.execute(
+                "INSERT INTO tool_calls(id,activity_id,invocation_key,fingerprint,tool,work_id,"
+                "status,result,started_at,finished_at,evidence_kind,arguments,effect) "
+                "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                (
+                    "web-idle-1",
+                    idle["id"],
+                    "k1",
+                    "fp1",
+                    "browser__goto",
+                    "w-idle-1",
+                    "succeeded",
+                    '{"ok":true,"data":{"url":"https://www.bilibili.com/","title":"B站"}}',
+                    now,
+                    now,
+                    "read",
+                    '{"url":"https://www.bilibili.com/"}',
+                    "read_only",
+                ),
+            )
+            tx.execute(
+                "INSERT INTO tool_calls(id,activity_id,invocation_key,fingerprint,tool,work_id,"
+                "status,result,started_at,finished_at,evidence_kind,arguments,effect) "
+                "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                (
+                    "web-priv-1",
+                    priv["id"],
+                    "k2",
+                    "fp2",
+                    "browser__goto",
+                    "w-priv-1",
+                    "succeeded",
+                    '{"ok":true,"data":{"url":"https://example.com/","title":"私聊查的网页"}}',
+                    now,
+                    now,
+                    "read",
+                    '{"url":"https://example.com/"}',
+                    "read_only",
+                ),
+            )
+        k.memory.select_sources(idle["id"], ["tool:web-idle-1"])
+        k.memory.select_sources(priv["id"], ["tool:web-priv-1"])
+
+        mem = k.memory.propose(
+            MemoryProposal(
+                kind="experience",
+                subjects=["self"],
+                content="刚在 B 站刷到一个超有趣的视频",
+                source_refs=["tool:web-idle-1"],
+                disclosure_scope=["*"],
+            ),
+            activity_id=idle["id"],
+        )
+        assert mem["disclosure_scope"] == ["*"]
+        assert k.memory._usable(mem, "tencent:101:private:USER_1") is True
+
+        with pytest.raises(Conflict, match="扩大来源范围"):
+            k.memory.propose(
+                MemoryProposal(
+                    kind="experience",
+                    subjects=["self"],
+                    content="私聊中查到的网页",
+                    source_refs=["tool:web-priv-1"],
+                    disclosure_scope=["*"],
+                ),
+                activity_id=priv["id"],
+            )
+    finally:
+        k.close()
