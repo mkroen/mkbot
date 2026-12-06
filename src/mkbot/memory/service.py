@@ -496,9 +496,13 @@ class MemoryService:
                 disclosure_scopes.append(parent["disclosure_scope"])
                 context_use_scopes.append(parent["use_scope"])
                 context_disclosure_scopes.append(parent["disclosure_scope"])
-                if parent["disclosure_scope"] != ["*"] and any(
-                    self._source(tx, root)["actor_id"] == "operator"
-                    for root in parent["source_refs"]
+                if (
+                    parent["disclosure_scope"] != ["*"]
+                    and tx.execute(
+                        "SELECT 1 FROM memory_evidence e JOIN memory_sources s "
+                        "ON s.id=e.source_id WHERE e.memory_id=? AND s.actor_id='operator' LIMIT 1",
+                        (parent["id"],),
+                    ).fetchone()
                 ):
                     has_restricted_operator_context = True
                 scope_parents.append(parent)
