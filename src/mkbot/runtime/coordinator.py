@@ -218,13 +218,41 @@ class Coordinator:
 
     def choose_sleep(self, activity_id: str, request: SleepRequest, *, invocation_key=None) -> dict:
         self._internal_activity(activity_id)
-        if request.earliest_wake_at <= self.clock.now():
+        now = self.clock.now()
+        if request.earliest_wake_at <= now:
             raise ValueError("唤醒时间必须在未来")
         if self.k.lifecycle.state()["phase"] != "awake":
             raise Conflict("只有清醒时可以决定休息")
-        keep_awake = self.k.body.inspect()["state"].get("keep_awake_until")
-        if keep_awake and keep_awake > timestamp(self.clock.now()):
+        body_view = self.k.body.inspect()
+        body_state = body_view["state"]
+        now_iso = timestamp(now)
+        keep_awake = body_state.get("keep_awake_until")
+        if keep_awake and keep_awake > now_iso:
             raise Conflict("当前处于人工保持清醒时段，暂不入睡，可改为等待或继续其他活动")
+        body_cfg = self.k.body.settings()
+        if body_cfg.circadian_enabled:
+            min_awake = body_state.get("minimum_awake_until")
+            if min_awake and min_awake > now_iso:
+                raise Conflict("刚醒不久（还在最短清醒时段内），暂不入睡，可继续活动或自然结束本轮")
+            from mkbot.character.rhythm import windows
+
+            near_bedtime = any(
+                w["start"] - timedelta(minutes=30) <= now < w["earliest"]
+                for w in windows(now, body_cfg)
+            )
+            energy = float(body_state.get("energy", 100.0))
+            short_nap = request.earliest_wake_at - now <= timedelta(
+                minutes=body_cfg.nap_minutes + 30
+            )
+            if (
+                not near_bedtime
+                and energy > body_cfg.idle_energy_threshold
+                and not (short_nap and energy <= 50.0)
+            ):
+                raise Conflict(
+                    f"当前精力还很充足（{energy:.0f}），离设定就寝时间（{body_cfg.sleep_time}）"
+                    "还早，先不用提前睡大觉，可以继续自由活动或自然结束本轮"
+                )
         return self._store_rest(activity_id, "sleep", request, invocation_key)
 
     def _internal_activity(self, activity_id: str) -> None:

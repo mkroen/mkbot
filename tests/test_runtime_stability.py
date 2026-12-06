@@ -538,7 +538,35 @@ def test_autonomous_public_web_tool_memory_can_be_shared_while_private_chat_stay
         k.memory.select_sources(idle["id"], ["tool:web-idle-1"])
         k.memory.select_sources(priv["id"], ["tool:web-priv-1"])
 
-        # Simulate real idle context: activity:<id> (@self) is attached to activity_sources!
+        # Simulate real idle context: activity:<id> (@self) AND an @self memory that inherited
+        # a public ["*"] operator-seeded memory as a scope dependency!
+        op_source = k.memory.operator_source("公开的世界观背景", scope=["*"])
+        pub_op = k.memory.propose(
+            MemoryProposal(
+                kind="opinion",
+                subjects=["self"],
+                content="公开的世界观背景",
+                source_refs=[op_source],
+                use_scope=["*"],
+                disclosure_scope=["*"],
+            ),
+            operator=True,
+        )
+        k.memory.select_refs(idle["id"], [{"id": pub_op["id"], "revision": pub_op["revision"]}])
+        self_only = k.memory.propose(
+            MemoryProposal(
+                kind="experience",
+                subjects=["self"],
+                content="之前仅内部保存的冲浪笔记",
+                source_refs=["tool:web-idle-1"],
+                disclosure_scope=["@self"],
+            ),
+            activity_id=idle["id"],
+        )
+        assert self_only["disclosure_scope"] == ["@self"]
+        k.memory.select_refs(
+            idle["id"], [{"id": self_only["id"], "revision": self_only["revision"]}]
+        )
         with k.db.transaction() as tx:
             k.memory.select_activity_scope_in(tx, idle["id"], idle["id"])
 
@@ -652,3 +680,44 @@ def test_skill_directory_search_falls_back_to_partial_match_on_multi_word_querie
     assert [item[0] for item in page["matches"]] == ["mcp_computer"]
     # Single-word unmatched query still returns empty.
     assert search_page(rows, {"skills"}, "skills", "完全不存在的能力", 0)["matches"] == []
+
+
+def test_circadian_guard_blocks_premature_high_energy_overnight_sleep(tmp_path):
+    """开启作息节律时，精力充足且远未到就寝时间不能提前睡大觉；临近就寝时间则放行。"""
+    from datetime import UTC, datetime, timedelta
+
+    from mkbot.domain.errors import Conflict
+    from mkbot.domain.models import ActivityRequest, SleepRequest
+    from mkbot.runtime.clock import ManualClock
+    from mkbot.runtime.kernel import Kernel
+
+    # 21:40 Asia/Shanghai == 13:40 UTC
+    clock = ManualClock(datetime(2026, 12, 6, 13, 40, tzinfo=UTC))
+    k = Kernel(tmp_path, clock)
+    try:
+        setting(
+            k,
+            "body",
+            circadian_enabled=True,
+            sleep_time="23:30",
+            wake_time="08:30",
+            timezone="Asia/Shanghai",
+            idle_energy_threshold=20.0,
+        )
+        idle = k.activities.create(
+            ActivityRequest(kind="idle", goal="自由活动", origin="autonomous")
+        )
+        k.activities.claim(idle["id"])
+        overnight = SleepRequest(
+            earliest_wake_at=clock.now() + timedelta(hours=10),
+            latest_wake_at=clock.now() + timedelta(hours=11),
+        )
+        with pytest.raises(Conflict, match="离设定就寝时间"):
+            k.scheduler.choose_sleep(idle["id"], overnight)
+
+        # Advance to 23:10 Asia/Shanghai (within 30 min of 23:30 bedtime) -> allowed!
+        clock.advance(seconds=90 * 60)
+        res = k.scheduler.choose_sleep(idle["id"], overnight)
+        assert res["accepted"] is True
+    finally:
+        k.close()

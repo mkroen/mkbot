@@ -500,7 +500,8 @@ class MemoryService:
                     parent["disclosure_scope"] != ["*"]
                     and tx.execute(
                         "SELECT 1 FROM memory_evidence e JOIN memory_sources s "
-                        "ON s.id=e.source_id WHERE e.memory_id=? AND s.actor_id='operator' LIMIT 1",
+                        "ON s.id=e.source_id WHERE e.memory_id=? AND s.actor_id='operator' "
+                        "AND s.disclosure_scope!='[\"*\"]' LIMIT 1",
                         (parent["id"],),
                     ).fetchone()
                 ):
@@ -556,7 +557,7 @@ class MemoryService:
                     if (
                         not explicit
                         and root_source["actor_id"] == "operator"
-                        and parent["disclosure_scope"] != ["*"]
+                        and root_source["disclosure_scope"] != ["*"]
                     ):
                         has_restricted_operator_context = True
                     if explicit and root in parent["evidence_refs"]:
