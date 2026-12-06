@@ -776,18 +776,39 @@ class AgentLoop:
         )
         if audience and (text.strip() or attachments):
             action_key = f"agent:{final_key}"
-            payload = k.outreach.payload(activity_id, text) or k.plans.delivery_payload(
-                activity_id, text
-            )
-            if attachments:
-                payload["attachments"] = attachments
-            delivery = k.outbox.enqueue(
-                action_key,
-                audience,
-                payload,
-                activity_id=activity_id,
-            )
-            state["result"] = {"text": text, "delivery_id": delivery["id"]}
+            sched_cfg = k.scheduler.settings()
+            chunks = [text]
+            if activity["kind"] == "chat" and sched_cfg.reply_split_enabled and text.strip():
+                from mkbot.channels.splitter import split_reply
+
+                chunks = split_reply(
+                    text,
+                    max_bubbles=sched_cfg.reply_split_max_bubbles,
+                    min_chars=sched_cfg.reply_split_min_chars,
+                ) or [text]
+            delivery_ids = []
+            for idx, chunk in enumerate(chunks):
+                part_key = action_key if idx == 0 else f"{action_key}:part:{idx}"
+                if idx == 0:
+                    payload = k.outreach.payload(activity_id, chunk) or k.plans.delivery_payload(
+                        activity_id, chunk
+                    )
+                    if attachments:
+                        payload["attachments"] = attachments
+                else:
+                    payload = {"text": chunk}
+                queued = k.outbox.enqueue(
+                    part_key,
+                    audience,
+                    payload,
+                    activity_id=activity_id,
+                )
+                delivery_ids.append(queued["id"])
+            state["result"] = {
+                "text": text,
+                "delivery_id": delivery_ids[0],
+                **({"delivery_ids": delivery_ids} if len(delivery_ids) > 1 else {}),
+            }
         else:
             state["result"] = {"text": text, "delivery_id": None}
         # 旧草稿要么属于仍在运行的活动，要么属于有完整结果的已完成活动。

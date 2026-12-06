@@ -33,6 +33,7 @@ class TencentSettings(StrictModel):
     transport: Literal["webhook", "websocket"] = "webhook"
     allow_outreach: bool = False
     intents: int = Field(default=INTENT_GROUP_AND_C2C, ge=0)
+    bubble_delay_seconds: float = Field(default=0.0, ge=0.0, le=10.0)
     media_origins: list[str] = Field(
         default_factory=lambda: [tencent_media.DEFAULT_ORIGIN], max_length=32
     )
@@ -458,7 +459,21 @@ class TencentChannel:
     async def _dispatch_loop(self):
         while not self.k._stopped:
             self.changed.clear()
-            if await self.dispatch_once() is not None:
+            sent = await self.dispatch_once()
+            if sent is not None:
+                if sent.get("status") == "sent" and not self.k._stopped:
+                    cfg, _ = self.config()
+                    if cfg.bubble_delay_seconds > 0:
+                        has_more = bool(
+                            self.k.db.rows(
+                                "SELECT 1 FROM deliveries d JOIN channel_routes r "
+                                "ON r.id=d.conversation_id WHERE r.channel='tencent' "
+                                "AND r.account=? AND d.status='pending' LIMIT 1",
+                                (cfg.app_id,),
+                            )
+                        )
+                        if has_more:
+                            await asyncio.sleep(cfg.bubble_delay_seconds)
                 continue
             if not self.k._stopped:
                 delay = self.retry_at - monotonic()

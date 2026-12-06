@@ -278,6 +278,11 @@ class ContextBuilder:
                 "或更正旧记忆（提供原 id 与 revision）时，先调用 memory__remember 再回复，"
                 "并用回执区分结果；遗忘操作由操作者在管理端执行。\n"
             )
+            if k.scheduler.settings().reply_split_enabled:
+                rule += (
+                    "口语节奏：日常闲聊像真人在聊天软件里自然发 1～3 句短话（用换行隔开），"
+                    "直接接住对方当下这一句，平实口语化，不必复读设定词或一次抛出多个追问。\n"
+                )
             system = rule + system
         messages = [
             Message(role="system", content=system),

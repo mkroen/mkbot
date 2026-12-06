@@ -12,6 +12,7 @@
 - **只读实时围观与零干扰浏览镜像**：新增只读接口 `GET /api/live` 与 `GET /api/browser/preview`（绝不抢占角色浏览器控制权或修改工作区版本），分离独立只读围观页 `/live` 与完整管理工作台 `/admin`，支持可选环境变量 `MKBOT_WATCH_PASSWORD` / `MKBOT_ADMIN_PASSWORD` 与 3 秒自动刷新状态、浏览画面截图、网页正文摘录、浏览足迹与分类时间线。
 - **自主冲浪公网见闻分享**：`memory.share_autonomous_web_memories`（默认开启）允许角色将自主独处期间浏览公开网页（`browser__*`）所沉淀的记忆用于 `outreach` 跨会话分享，私聊内工具与消息仍严格按原会话隔离。
 - **管理端交互式浏览器接管**：新增 `POST /api/browser/interact` 与 `/admin#browser`（「🌐 浏览器接管」）大屏交互工作台，支持在人工接管期间直接在网页画面上鼠标点击、滚轮滚动、中文键盘输入、按键及后退/刷新操作，并与角色自主浏览共享同一持久化 Profile 目录，交回控制权后登录态无缝保留。
+- **MaiBot 风格多气泡分段回复与打字节奏**：新增 `channels/splitter.py` 与 `scheduler.reply_split_enabled` / `reply_split_max_bubbles` / `tencent.bubble_delay_seconds`，支持将日常聊天回复自然拆分为 1～3 条短气泡依次发送（自动保护代码块、列表与链接，QQ 官方渠道依次递增 `msg_seq` 并带拟人停顿）。
 
 ## 0.2.0a1
 

@@ -140,3 +140,60 @@ async def test_tencent_proactive_c2c_outreach_sends_without_msg_id(tmp_path, clo
         history = adapter.status("sent")["deliveries"]
         assert history[0]["confirmation"] == "platform"
         assert history[0]["message_id"] == "proactive-msg-99"
+
+
+async def test_tencent_multi_bubble_chat_reply_uses_incrementing_msg_seq(
+    tmp_path, clock, monkeypatch
+):
+    """开启 reply_split_enabled 后，同一条 QQ 来信的 3 条分段气泡依次使用 msg_seq=1,2,3 发出。"""
+    from test_model_gateway import ScriptedProvider
+    from test_scheduler import choice, enable
+
+    monkeypatch.setenv("MKBOT_TENCENT_SECRET", SECRET)
+    sent_requests: list[tuple[str, dict]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content)
+        sent_requests.append((request.url.path, body))
+        if request.url.path == "/app/getAppAccessToken":
+            return httpx.Response(200, json={"access_token": TOKEN, "expires_in": 7200})
+        if request.url.path == "/v2/users/OPENID_USER_3/messages":
+            return httpx.Response(200, json={"id": f"reply-seq-{body.get('msg_seq')}"})
+        return httpx.Response(404)
+
+    monkeypatch.setattr("mkbot_channel_tencent.channel.API_BASE", "https://mock.qq.invalid")
+    with closing(Kernel(tmp_path, clock)) as k:
+        adapter = k.channels.get("tencent")
+        adapter.transport = httpx.MockTransport(handler)
+        setting(k, "tencent", enabled=True, app_id="101", transport="websocket")
+        enable(
+            k,
+            ScriptedProvider(choice("reply", text="哇这么快！\n谢啦我待会儿去刷两眼B站")),
+            debounce_seconds=0,
+            conversation_cooldown_seconds=0,
+        )
+        setting(k, "scheduler", reply_split_enabled=True, reply_split_max_bubbles=3)
+        adapter.receive(
+            *adapter.config(),
+            {
+                "op": 0,
+                "t": "C2C_MESSAGE_CREATE",
+                "d": {
+                    "id": "qq-in-msg-9",
+                    "timestamp": clock.now().isoformat(),
+                    "author": {"user_openid": "OPENID_USER_3"},
+                    "content": "帮你登好B站啦",
+                },
+            },
+        )
+        turn = await k.scheduler.step()
+        assert turn["result"]["status"] == "completed"
+        d1 = await adapter.dispatch_once()
+        d2 = await adapter.dispatch_once()
+        assert d1["status"] == "sent" and d2["status"] == "sent"
+        msg_calls = [b for p, b in sent_requests if p.endswith("/messages")]
+        assert len(msg_calls) == 2
+        assert [(b["msg_id"], b["msg_seq"], b["content"]) for b in msg_calls] == [
+            ("qq-in-msg-9", 1, "哇这么快！"),
+            ("qq-in-msg-9", 2, "谢啦我待会儿去刷两眼B站"),
+        ]

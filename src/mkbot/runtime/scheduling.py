@@ -30,6 +30,9 @@ class SchedulerSettings(StrictModel):
     max_plans_per_root: int = Field(default=4, ge=1, le=20)
     max_runs_per_plan: int = Field(default=8, ge=1, le=100)
     minimum_plan_interval_seconds: int = Field(default=60, ge=1, le=86400)
+    reply_split_enabled: bool = False
+    reply_split_max_bubbles: int = Field(default=3, ge=1, le=4)
+    reply_split_min_chars: int = Field(default=24, ge=10, le=200)
     idle_goal: str = Field(
         default="根据自己的兴趣、经历和未完成计划，选择现在想做的事。"
         "可以使用技能，也可以等待或休息；没有新进展时不要反复自问自答。",
