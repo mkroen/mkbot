@@ -21,11 +21,14 @@ const authError = document.getElementById("auth-error");
 const viewRoot = document.getElementById("view-root");
 const statusPill = document.getElementById("character-pill");
 const statusLabel = document.getElementById("status-label");
+const botPowerBtn = document.getElementById("bot-power-btn");
 const modelBadge = document.getElementById("model-badge");
 const logoutBtn = document.getElementById("logout-btn");
 
 let cleanupView = null;
 let statusTimer = null;
+let currentPaused = false;
+let powerBusy = false;
 
 function currentTab() {
   const hash = (window.location.hash || "#chat").replace(/^#/, "");
@@ -45,15 +48,52 @@ function showAuth(message = "") {
   }
 }
 
+function updatePowerButton(paused) {
+  currentPaused = Boolean(paused);
+  if (!botPowerBtn) return;
+  botPowerBtn.classList.remove("hidden", "bot-power-on", "bot-power-off");
+  botPowerBtn.disabled = powerBusy;
+  if (currentPaused) {
+    botPowerBtn.classList.add("bot-power-on");
+    botPowerBtn.textContent = powerBusy ? "正在启动…" : "▶ 启动 Bot";
+    botPowerBtn.title = "恢复千夜子自主活动与 QQ 对话处理";
+  } else {
+    botPowerBtn.classList.add("bot-power-off");
+    botPowerBtn.textContent = powerBusy ? "正在关闭…" : "⏸ 关闭 Bot";
+    botPowerBtn.title = "暂停自主活动与 QQ 回复并释放显存（面板保持在线）";
+  }
+}
+
 async function refreshStatus() {
   try {
     const [st, route] = await Promise.all([api("/api/status"), api("/api/chat/route")]);
     const phase = st.paused ? "paused" : (st.phase || "awake");
-    const labels = { awake: "清醒在线", waking: "苏醒中", sleeping: "睡眠中", paused: "已暂停" };
+    const labels = { awake: "清醒在线", waking: "苏醒中", sleeping: "睡眠中", paused: "已关闭（面板在线）" };
     statusPill.className = `status-pill ${phase}`;
     statusLabel.textContent = labels[phase] || phase;
+    updatePowerButton(st.paused);
     modelBadge.textContent = route.model ? `模型：${route.model}` : "尚未配置模型";
   } catch { /* handled by api() */ }
+}
+
+if (botPowerBtn) {
+  botPowerBtn.addEventListener("click", async () => {
+    if (powerBusy) return;
+    powerBusy = true;
+    const targetResume = currentPaused;
+    updatePowerButton(currentPaused);
+    try {
+      await api(targetResume ? "/api/lifecycle/resume" : "/api/lifecycle/pause", { method: "POST" });
+      toast(targetResume ? "千夜子已启动运行" : "千夜子已关闭待机（面板保持在线，模型显存自动释放）");
+      await refreshStatus();
+      if (currentTab() === "life") mountCurrentRoute();
+    } catch (err) {
+      toast(err.message || "切换 Bot 状态失败", true);
+    } finally {
+      powerBusy = false;
+      updatePowerButton(currentPaused);
+    }
+  });
 }
 
 function mountCurrentRoute() {

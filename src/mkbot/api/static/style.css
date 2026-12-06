@@ -95,6 +95,27 @@ code {
   gap: 8px;
   padding: 4px 6px;
 }
+.bot-power-btn {
+  width: 100%;
+  justify-content: center;
+  font-weight: 600;
+}
+.bot-power-on {
+  background: var(--success);
+  color: #fff;
+  border-color: var(--success);
+}
+.bot-power-on:hover {
+  filter: brightness(0.94);
+}
+.bot-power-off {
+  background: var(--danger-soft);
+  color: var(--danger);
+  border-color: rgba(217, 70, 70, 0.25);
+}
+.bot-power-off:hover {
+  background: #fbdada;
+}
 .brand-title { font-size: 20px; font-weight: 800; letter-spacing: -0.02em; }
 
 .status-pill {

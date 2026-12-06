@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>mkbot · 管理工作台</title>
-  <link rel="stylesheet" href="/static/style.css?v=4">
+  <link rel="stylesheet" href="/static/style.css?v=5">
 </head>
 <body>
   <div id="auth-gate" class="auth-gate">
@@ -30,6 +30,9 @@
           <span class="dot"></span>
           <span id="status-label">连接中…</span>
         </div>
+        <button id="bot-power-btn" type="button" class="btn btn-sm bot-power-btn hidden" title="控制千夜子运行或暂停待机（面板始终保持在线）">
+          关闭 Bot
+        </button>
       </div>
       <nav class="nav-links" aria-label="主导航">
         <a href="/live" target="_blank" rel="noopener noreferrer" class="nav-item">
@@ -67,6 +70,6 @@
   </div>
 
   <div id="toast-root" class="toast-root" aria-live="polite"></div>
-  <script type="module" src="/static/app.mjs?v=4"></script>
+  <script type="module" src="/static/app.mjs?v=5"></script>
 </body>
 </html>

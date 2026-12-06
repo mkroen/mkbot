@@ -13,7 +13,7 @@ const STATE_LABELS = {
   running: "正在活动",
   idle: "清醒空闲",
   sleeping: "睡眠中",
-  paused: "已暂停",
+  paused: "已关闭（面板在线）",
 };
 
 function fmtClock(iso) {

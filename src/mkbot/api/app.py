@@ -469,10 +469,35 @@ def create_app(
         k.notify()
         return k.lifecycle.state()
 
+    def _trigger_pause_unload() -> None:
+        raw = (os.environ.get("MKBOT_PAUSE_UNLOAD_URL") or "").strip()
+        if not raw:
+            return
+        from urllib.parse import urlsplit
+
+        parsed = urlsplit(raw)
+        if parsed.scheme != "http" or parsed.hostname not in ("127.0.0.1", "localhost", "::1"):
+            return
+
+        import threading
+        import urllib.request
+
+        def _worker() -> None:
+            try:
+                req = urllib.request.Request(raw, data=b"", method="POST")
+                opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+                with opener.open(req, timeout=20):
+                    pass
+            except Exception:
+                pass
+
+        threading.Thread(target=_worker, name="mkbot-pause-unload", daemon=True).start()
+
     @app.post("/api/lifecycle/pause")
     def pause(k: KernelDependency):
         result = k.lifecycle.pause(True)
         k.notify()
+        _trigger_pause_unload()
         return result
 
     @app.post("/api/lifecycle/resume")
