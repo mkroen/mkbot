@@ -57,7 +57,7 @@ def setup(k, provider):
 
 def peer(requests):
     async def serve(req):
-        if req.url.host == "api.bot.qq.com":
+        if req.url.host in {"api.bot.qq.com", "bots.qq.com"}:
             if req.url.path == "/app/getAppAccessToken":
                 return httpx.Response(
                     200, json={"access_token": "fixture-issued", "expires_in": 7200}

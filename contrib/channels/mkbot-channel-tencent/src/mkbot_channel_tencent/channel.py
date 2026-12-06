@@ -7,6 +7,7 @@ import os
 import re
 from datetime import datetime
 from time import monotonic
+from typing import Literal
 from urllib.parse import urlsplit
 
 import httpx
@@ -19,14 +20,19 @@ from mkbot.runtime.chat_batches import reply_event_ids_in
 from mkbot.storage.database import encode
 from mkbot_channel_tencent import evidence
 from mkbot_channel_tencent import media as tencent_media
+from mkbot_channel_tencent.gateway import INTENT_GROUP_AND_C2C, TencentGateway
 
 API_BASE = "https://api.bot.qq.com"
+TOKEN_URL = "https://bots.qq.com/app/getAppAccessToken"
 
 
 class TencentSettings(StrictModel):
     enabled: bool = False
     app_id: str = Field(default="", pattern=r"^(?:[0-9]{1,32})?$")
     secret_env: str = Field(default="MKBOT_TENCENT_SECRET", pattern=r"^[A-Z][A-Z0-9_]{0,99}$")
+    transport: Literal["webhook", "websocket"] = "webhook"
+    allow_outreach: bool = False
+    intents: int = Field(default=INTENT_GROUP_AND_C2C, ge=0)
     media_origins: list[str] = Field(
         default_factory=lambda: [tencent_media.DEFAULT_ORIGIN], max_length=32
     )
@@ -74,6 +80,7 @@ class TencentChannel:
         self.retry_at = 0
         self.retry_revision = None
         self.wait_reason = ""
+        self.gateway = TencentGateway(self)
         with kernel.db.transaction() as tx:
             tx.execute(
                 "CREATE TABLE IF NOT EXISTS tencent_messages(event_id TEXT PRIMARY KEY "
@@ -107,7 +114,25 @@ class TencentChannel:
         """在途发送由公共 Outbox 的启动恢复标为待核对。"""
 
     def outreach_block(self, route):
-        return "此适配器当前只支持被动文字回复"
+        cfg, _ = self.config()
+        if not cfg.enabled or cfg.app_id != route["account"]:
+            return "等待原渠道账号启用"
+        if not cfg.allow_outreach:
+            return "此适配器当前只支持被动文字回复"
+        return None
+
+    def register_c2c_peer(self, settings, revision, data):
+        peer = openid(data.get("openid") or data.get("user_openid") or "")
+        route = f"tencent:{settings.app_id}:private:{peer}"
+        with self.k.db.transaction() as tx:
+            if self.config()[1] != revision:
+                raise Conflict("腾讯渠道配置已变化")
+            tx.execute(
+                "INSERT OR IGNORE INTO channel_routes VALUES(?,'tencent',?,?,?)",
+                (route, settings.app_id, "private", peer),
+            )
+        self.k.notify()
+        return route
 
     def receive(self, settings, revision, packet):
         event_type = packet.get("t")
@@ -218,10 +243,15 @@ class TencentChannel:
             return self.token[1]
         secret = os.environ.get(cfg.secret_env)
         failure = "尚未配置 AppSecret 环境变量"
+        token_endpoint = (
+            TOKEN_URL
+            if API_BASE == "https://api.bot.qq.com"
+            else API_BASE + "/app/getAppAccessToken"
+        )
         if secret:
             try:
                 response = await client.post(
-                    API_BASE + "/app/getAppAccessToken",
+                    token_endpoint,
                     json={"appId": cfg.app_id, "clientSecret": secret},
                 )
                 response.raise_for_status()
@@ -294,14 +324,27 @@ class TencentChannel:
             if not cfg.enabled or state["paused"] or state["phase"] == "sleeping":
                 return None
             candidates = self.k.db.rows(
-                "SELECT d.id,r.id AS route,r.kind,r.peer FROM deliveries d JOIN channel_routes r "
-                "ON r.id=d.conversation_id WHERE r.channel='tencent' AND r.account=? "
-                "AND d.status='pending' ORDER BY d.created_at,d.rowid LIMIT 1",
+                "SELECT d.id,r.id AS route,r.kind,r.peer,u.request_id FROM deliveries d "
+                "JOIN channel_routes r ON r.id=d.conversation_id "
+                "LEFT JOIN outreach_runs u ON u.activity_id=d.activity_id "
+                "WHERE r.channel='tencent' AND r.account=? "
+                "AND d.status='pending' ORDER BY d.created_at,d.rowid",
                 (cfg.app_id,),
             )
             if not candidates or (revision == self.retry_revision and self.retry_at > monotonic()):
                 return None
-            item = candidates[0]
+            item = None
+            with self.k.db.read() as tx:
+                for candidate in candidates:
+                    if candidate["request_id"]:
+                        req = self.k.outreach._request(tx, candidate["request_id"])
+                        ready, _ = self.k.outreach._ready_at(tx, req)
+                        if ready is None or ready > self.k.clock.now():
+                            continue
+                    item = candidate
+                    break
+            if item is None:
+                return None
             async with self._client() as client:
                 try:
                     token = await self._access_token(client, cfg, revision)
@@ -316,9 +359,10 @@ class TencentChannel:
                 self.wait_reason = ""
                 send = {}
                 error = ""
+                proactive = False
 
                 def bind(tx, row, work):
-                    nonlocal error
+                    nonlocal error, proactive
                     try:
                         payload = json.loads(row["payload"])
                         if (
@@ -326,8 +370,21 @@ class TencentChannel:
                             or not isinstance(payload.get("text"), str)
                             or not payload["text"].strip()
                         ):
-                            raise ValueError("腾讯适配器当前只能被动发送文字")
-                        mid, seq = self._bind(tx, row, item["route"])
+                            raise ValueError("腾讯适配器当前只能发送文字消息")
+                        if item["request_id"]:
+                            if not cfg.allow_outreach:
+                                raise ValueError("腾讯渠道未启用主动消息发送")
+                            proactive = True
+                            send.update(msg_type=0, content=payload["text"])
+                            return
+                        try:
+                            mid, seq = self._bind(tx, row, item["route"])
+                        except ValueError:
+                            if cfg.allow_outreach:
+                                proactive = True
+                                send.update(msg_type=0, content=payload["text"])
+                                return
+                            raise
                         send.update(msg_type=0, content=payload["text"], msg_id=mid, msg_seq=seq)
                     except ValueError as exc:
                         error = str(exc)
@@ -356,6 +413,19 @@ class TencentChannel:
                         return settle(
                             "failed", error=f"腾讯拒绝本次回复（HTTP {reply.status_code}）"
                         )
+                    if reply.status_code in (400, 429):
+                        code = None
+                        try:
+                            body = reply.json()
+                            if isinstance(body, dict) and isinstance(body.get("code"), int):
+                                code = body["code"]
+                        except ValueError:
+                            pass
+                        suffix = f"，错误码 {code}" if code is not None else ""
+                        return settle(
+                            "failed",
+                            error=f"腾讯未受理本次消息（HTTP {reply.status_code}{suffix}）",
+                        )
                     if not reply.is_success:
                         return settle(
                             "unknown", error=f"平台返回 HTTP {reply.status_code}，需核对原发送"
@@ -368,23 +438,24 @@ class TencentChannel:
                         or len(result["id"]) > 512
                     ):
                         raise ValueError("缺少消息编号")
-                    return settle(
-                        "sent",
-                        origin="tencent_api",
-                        receipt={
+                    receipt = (
+                        {"channel": "tencent", "message_id": result["id"], "proactive": True}
+                        if proactive
+                        else {
                             "channel": "tencent",
                             "message_id": result["id"],
                             "reply_to": send["msg_id"],
                             "seq": send["msg_seq"],
-                        },
+                        }
                     )
+                    return settle("sent", origin="tencent_api", receipt=receipt)
                 except asyncio.CancelledError:
                     settle("unknown", error="等待腾讯回执时中断")
                     raise
                 except (httpx.HTTPError, ValueError):
                     return settle("unknown", error="未取得有效腾讯回执，需核对原发送")
 
-    async def run(self):
+    async def _dispatch_loop(self):
         while not self.k._stopped:
             self.changed.clear()
             if await self.dispatch_once() is not None:
@@ -395,6 +466,9 @@ class TencentChannel:
                     await asyncio.wait_for(self.changed.wait(), delay if delay > 0 else None)
                 except TimeoutError:
                     pass
+
+    async def run(self):
+        await asyncio.gather(self._dispatch_loop(), self.gateway.run())
 
     def status(self, view="all", offset=0, limit=30):
         try:
@@ -416,9 +490,12 @@ class TencentChannel:
                 "connection": {
                     "secret_ready": bool(os.environ.get(cfg.secret_env)),
                     "signer_ready": signer,
+                    "transport": cfg.transport,
+                    "allow_outreach": cfg.allow_outreach,
                     "scheduler_enabled": scheduler.enabled and scheduler.chat_enabled,
                     "credential": checks.get("credential"),
                     "callback": checks.get("callback"),
+                    "gateway": checks.get("gateway"),
                 },
                 **evidence.account_records(tx, cfg.app_id, view, offset, limit),
             }

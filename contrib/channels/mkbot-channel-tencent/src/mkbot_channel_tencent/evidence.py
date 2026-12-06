@@ -66,8 +66,9 @@ _DELIVERIES = """
                 THEN substr(json_extract(d.receipt,'$.message_id'),1,512) END AS message_id,
            CASE WHEN s.event_type IS NOT NULL AND json_extract(s.data,'$.origin')='tencent_api'
                      AND d.status='sent' AND json_extract(d.receipt,'$.channel')='tencent'
-                     AND json_extract(d.receipt,'$.reply_to')=m.message_id
-                     AND json_extract(d.receipt,'$.seq')=b.seq
+                     AND ((json_extract(d.receipt,'$.reply_to')=m.message_id
+                           AND json_extract(d.receipt,'$.seq')=b.seq)
+                          OR json_extract(d.receipt,'$.proactive')=1)
                      AND json_type(d.receipt,'$.message_id')='text'
                      AND length(json_extract(d.receipt,'$.message_id'))>0 THEN 'platform'
                 WHEN json_extract(s.data,'$.origin')='operator' THEN 'operator'

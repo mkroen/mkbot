@@ -8,6 +8,7 @@
 - **MCP 沙盒与运维增强**：支持配置 `effect`（`external` / `local` / `read_only`）、`allowed_tools` / `blocked_tools` 通配过滤、`auto_sync` 启动自动同步，并消除客户端超时与外层注册表超时的竞态，防止沙盒命令超时锁死调度器。
 - **本地窗口与思考模型适配**：路由新增 `max_context_tokens`（窗口触顶前主动折叠工具历史）与 `include_reasoning_in_history`（按需剥离历史思考链）；白名单支持 `reasoning_budget` / `chat_template_kwargs`；流式 `finish_reason="length"` 归类为 `output_truncated`，不触发熔断并在多轮工具调用时自动折叠重试。
 - **自主调度与鲁棒性**：新增 `scheduler.auto_retire_exhausted_idle`（默认开启），无未决外部副作用的空闲活动耗尽步数/无进展上限时自动归档而不永久阻塞后续独处调度；`life__sleep` 遵守 `keep_awake_until` 人工清醒窗口；按需技能提供精简目录摘要；记忆整理与多模态 JSON 解析兼容 Markdown 代码块；浏览器异常保留脱敏根因摘要。
+- **腾讯官方 QQ Bot WebSocket 与主动私聊**：`mkbot-channel-tencent` 修正正式环境令牌接口为 `https://bots.qq.com/app/getAppAccessToken`，新增官方 WebSocket Gateway 接入模式（`transport: "websocket"`，免公网域名回调，支持心跳/重连/续传及 `FRIEND_ADD` / `C2C_MSG_RECEIVE` 路由注册），并支持在 `allow_outreach: true` 下向已授权 C2C 联系人发送主动私聊消息（不带 `msg_id`）。
 
 ## 0.2.0a1
 

@@ -1,7 +1,7 @@
 from datetime import UTC, datetime
 
 import pytest
-from mkbot_channel_tencent import TencentAdapter
+from mkbot_channel_tencent import TencentChannel
 
 from mkbot.runtime.clock import ManualClock
 from mkbot.runtime.kernel import Kernel
@@ -14,6 +14,6 @@ def clock():
 
 @pytest.fixture
 def kernel(tmp_path, clock):
-    instance = Kernel(tmp_path / "instance", clock, channel_adapters=(TencentAdapter,))
+    instance = Kernel(tmp_path / "instance", clock, channel_adapters=(TencentChannel,))
     yield instance
     instance.close()
