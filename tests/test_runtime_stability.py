@@ -715,8 +715,15 @@ def test_circadian_guard_blocks_premature_high_energy_overnight_sleep(tmp_path):
         with pytest.raises(Conflict, match="离设定就寝时间"):
             k.scheduler.choose_sleep(idle["id"], overnight)
 
-        # Advance to 23:10 Asia/Shanghai (within 30 min of 23:30 bedtime) -> allowed!
+        # Advance to 23:10 Asia/Shanghai (within 30 min of 23:30 bedtime) -> allowed even if
+        # minimum_awake_until is still in the future!
         clock.advance(seconds=90 * 60)
+        with k.db.transaction() as tx:
+            row = json.loads(
+                tx.execute("SELECT state FROM body_state WHERE id='main'").fetchone()["state"]
+            )
+            row["minimum_awake_until"] = (clock.now() + timedelta(minutes=20)).isoformat()
+            tx.execute("UPDATE body_state SET state=? WHERE id='main'", (json.dumps(row),))
         res = k.scheduler.choose_sleep(idle["id"], overnight)
         assert res["accepted"] is True
     finally:

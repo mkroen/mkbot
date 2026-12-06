@@ -231,15 +231,15 @@ class Coordinator:
             raise Conflict("当前处于人工保持清醒时段，暂不入睡，可改为等待或继续其他活动")
         body_cfg = self.k.body.settings()
         if body_cfg.circadian_enabled:
-            min_awake = body_state.get("minimum_awake_until")
-            if min_awake and min_awake > now_iso:
-                raise Conflict("刚醒不久（还在最短清醒时段内），暂不入睡，可继续活动或自然结束本轮")
             from mkbot.character.rhythm import windows
 
             near_bedtime = any(
                 w["start"] - timedelta(minutes=30) <= now < w["earliest"]
                 for w in windows(now, body_cfg)
             )
+            min_awake = body_state.get("minimum_awake_until")
+            if not near_bedtime and min_awake and min_awake > now_iso:
+                raise Conflict("刚醒不久（还在最短清醒时段内），暂不入睡，可继续活动或自然结束本轮")
             energy = float(body_state.get("energy", 100.0))
             short_nap = request.earliest_wake_at - now <= timedelta(
                 minutes=body_cfg.nap_minutes + 30
