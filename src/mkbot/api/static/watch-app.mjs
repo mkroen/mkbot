@@ -58,8 +58,9 @@ loginForm.addEventListener("submit", async (e) => {
 });
 
 window.addEventListener("mkbot:unauthorized", () => {
+  const wasLoggedIn = !watchShell.classList.contains("hidden");
   clearWatchKey();
-  showAuth("密码无效或已更改，请重新输入");
+  if (wasLoggedIn) showAuth("密码无效或已更改，请重新输入");
 });
 
 const initial = savedWatchKey();
@@ -67,8 +68,8 @@ if (initial) {
   setToken(initial);
   enterWatch().catch(() => {
     clearWatchKey();
-    showAuth();
+    enterWatch().catch(() => showAuth());
   });
 } else {
-  showAuth();
+  enterWatch().catch(() => showAuth());
 }

@@ -113,8 +113,9 @@ window.addEventListener("hashchange", () => {
 });
 
 window.addEventListener("mkbot:unauthorized", () => {
+  const wasLoggedIn = !appShell.classList.contains("hidden");
   clearAdminKey();
-  showAuth("密码无效或已更改，请重新输入");
+  if (wasLoggedIn) showAuth("密码无效或已更改，请重新输入");
 });
 
 const initial = savedAdminKey();
@@ -122,8 +123,8 @@ if (initial) {
   setToken(initial);
   enterApp().catch(() => {
     clearAdminKey();
-    showAuth();
+    enterApp().catch(() => showAuth());
   });
 } else {
-  showAuth();
+  enterApp().catch(() => showAuth());
 }

@@ -427,8 +427,9 @@ export function mountChatView(container) {
     const url = `/api/chat/conversations/${encodeURIComponent(activeId)}/stream`;
     (async () => {
       try {
+        const tok = getToken();
         const res = await fetch(url, {
-          headers: { Authorization: `Bearer ${getToken()}` },
+          headers: tok ? { Authorization: `Bearer ${tok}` } : {},
           signal,
         });
         if (!res.ok || !res.body) return;
