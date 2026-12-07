@@ -1234,6 +1234,10 @@ def create_app(
     def live_page():
         return FileResponse(static / "watch.html")
 
+    @app.get("/console", include_in_schema=False)
+    def console_page():
+        return FileResponse(static / "console" / "index.html")
+
     @app.get("/watch", include_in_schema=False)
     def watch_redirect():
         return RedirectResponse(url="/live", status_code=307)
