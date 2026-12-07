@@ -6,7 +6,7 @@
     <title>mkbot · 角色管理控制台</title>
     <link rel="stylesheet" href="/static/console/style.css?v=1" />
     <link rel="stylesheet" href="/static/console/chat.css?v=1" />
-    <script type="module" src="/static/console/app.js?v=1"></script>
+    <script type="module" src="/static/console/app.js?v=2"></script>
   </head>
   <body>
     <section id="login" class="login-shell" hidden>
@@ -1875,7 +1875,7 @@
                   </div>
                 </div>
                 <label for="persona-identity">自我设定</label
-                ><textarea id="persona-identity" rows="6" required></textarea
+                ><textarea id="persona-identity" rows="4"></textarea
                 ><label for="persona-style">表达风格与相处方式</label
                 ><textarea id="persona-style" rows="4"></textarea>
                 <div class="button-row">
@@ -1883,8 +1883,8 @@
                   ><button id="reload-persona" type="button">重新读取</button>
                 </div>
               </form>
-              <details>
-                <summary>完整配置 / 自由编辑</summary>
+              <details id="persona-full-details">
+                <summary>完整配置 / 自由编辑（含世界观、外貌、关系、作息等扩展字段）</summary>
                 <p class="muted small-copy">
                   可以添加额外设定。保存完整配置后会同步到上方表单，每次保存建立新版本。
                 </p>

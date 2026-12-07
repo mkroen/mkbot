@@ -684,8 +684,21 @@ export function mountSettingsView(container) {
       ]);
 
       const pName = h("input", { type: "text", value: persona.content.name || "" });
-      const pIdentity = h("textarea", { rows: 3, value: persona.content.identity || "" });
+      const extraPersonaKeys = Object.keys(persona.content || {}).filter(
+        (k) => !["name", "identity", "style", "interests"].includes(k)
+      );
+      const pIdentity = h("textarea", {
+        rows: 3,
+        value: persona.content.identity || "",
+        placeholder:
+          !persona.content.identity && extraPersonaKeys.length
+            ? persona.content.tagline
+              ? `当前使用下方完整结构化人设（${extraPersonaKeys.length} 项扩展字段）：${persona.content.tagline}`
+              : `当前使用下方完整结构化人设（${extraPersonaKeys.length} 项扩展字段）`
+            : "输入角色身份与设定",
+      });
       const pStyle = h("input", { type: "text", value: persona.content.style || "" });
+      const pJson = h("textarea", { class: "code-area", value: JSON.stringify(persona.content, null, 2) });
       const mEditor = h("textarea", { class: "code-area", value: JSON.stringify(models.content, null, 2) });
       const sEnabled = h("input", { type: "checkbox", checked: Boolean(scheduler.content.enabled) });
       const sAuto = h("input", { type: "checkbox", checked: Boolean(scheduler.content.autonomous_enabled) });
@@ -709,18 +722,35 @@ export function mountSettingsView(container) {
               class: "btn btn-primary btn-sm",
               onClick: async () => {
                 try {
+                  const nextContent = { ...persona.content, name: pName.value.trim(), style: pStyle.value.trim() };
+                  const idVal = pIdentity.value.trim();
+                  if (idVal) nextContent.identity = idVal;
+                  else delete nextContent.identity;
                   await api("/api/config/persona", {
                     method: "PUT",
-                    body: {
-                      expected_revision: persona.revision,
-                      content: { ...persona.content, name: pName.value.trim(), identity: pIdentity.value.trim(), style: pStyle.value.trim() },
-                    },
+                    body: { expected_revision: persona.revision, content: nextContent },
                   });
                   toast("角色人格已更新");
                   render();
                 } catch (err) { toast(err.message, true); }
               },
-            }, "保存人格")
+            }, "保存基础字段"),
+            h("label", { class: "field" }, h("span", {}, `完整人格配置 JSON（含世界观 / 外貌 / 关系等共 ${Object.keys(persona.content || {}).length} 项字段）`), pJson),
+            h("button", {
+              type: "button",
+              class: "btn btn-sm",
+              onClick: async () => {
+                try {
+                  const parsed = JSON.parse(pJson.value);
+                  await api("/api/config/persona", {
+                    method: "PUT",
+                    body: { expected_revision: persona.revision, content: parsed },
+                  });
+                  toast("完整人格配置已保存");
+                  render();
+                } catch (err) { toast(err.message, true); }
+              },
+            }, "保存完整人格 JSON")
           ),
           h(
             "div",

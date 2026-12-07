@@ -79,9 +79,18 @@ export function createSelfContext({
       return;
     }
     if (expected !== generation || sequence !== requestSequence) return;
-    const content = data.persona.content;
+    const content = data.persona.content || {};
     $("self-name").textContent = content.name || "角色";
-    $("self-identity").textContent = content.identity || "尚未填写自我设定";
+    const identitySummary =
+      content.identity ||
+      [
+        content.tagline,
+        content.appearance_and_personality?.appearance,
+        content.worldview?.city_and_time,
+      ]
+        .filter(Boolean)
+        .join("\n\n");
+    $("self-identity").textContent = identitySummary || "尚未填写自我设定";
     $("self-style").textContent = content.style || "尚未填写表达风格";
     $("self-persona-interests").textContent =
       Array.isArray(content.interests) && content.interests.length

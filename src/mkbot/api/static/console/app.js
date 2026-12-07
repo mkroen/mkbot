@@ -609,15 +609,26 @@ async function inbox() {
 }
 function fillPersona(item) {
   revision = item.revision;
-  personaContent = item.content;
+  personaContent = item.content || {};
   $("config-revision").textContent = `版本 ${revision}`;
-  $("persona-json").value = JSON.stringify(item.content, null, 2);
-  $("persona-name").value = item.content.name || "";
-  $("persona-identity").value = item.content.identity || "";
-  $("persona-style").value = item.content.style || "";
-  $("persona-interests").value = Array.isArray(item.content.interests)
-    ? item.content.interests.join("，")
+  $("persona-json").value = JSON.stringify(personaContent, null, 2);
+  $("persona-name").value = personaContent.name || "";
+  $("persona-identity").value = personaContent.identity || "";
+  const extraKeys = Object.keys(personaContent).filter(
+    (k) => !["name", "identity", "style", "interests"].includes(k),
+  );
+  $("persona-identity").placeholder =
+    !personaContent.identity && extraKeys.length
+      ? personaContent.tagline
+        ? `当前使用下方结构化完整人设（共 ${extraKeys.length} 项扩展字段）：${personaContent.tagline}`
+        : `当前使用下方结构化完整人设（共 ${extraKeys.length} 项扩展字段）`
+      : "填写角色自我设定，或在下方完整配置中编辑";
+  $("persona-style").value = personaContent.style || "";
+  $("persona-interests").value = Array.isArray(personaContent.interests)
+    ? personaContent.interests.join("，")
     : "";
+  const fullDetails = $("persona-full-details");
+  if (fullDetails && extraKeys.length > 0) fullDetails.open = true;
 }
 async function persona() {
   fillPersona(await api("config/persona"));
@@ -1151,10 +1162,13 @@ $("persona-fields-form").addEventListener("submit", (event) => {
     const content = {
       ...personaContent,
       name: $("persona-name").value,
-      identity: $("persona-identity").value,
       style: $("persona-style").value,
       interests: splitIds($("persona-interests").value),
     };
+    const identityVal = $("persona-identity").value.trim();
+    if (identityVal) content.identity = identityVal;
+    else if ("identity" in content && Object.keys(content).length <= 4) content.identity = "";
+    else delete content.identity;
     fillPersona(
       await api("config/persona", "PUT", {
         expected_revision: revision,
