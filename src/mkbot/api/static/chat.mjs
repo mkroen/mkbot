@@ -1,4 +1,4 @@
-import { api, fetchBlobUrl, fmtBytes, fmtTime, getToken, h, newId, toast } from "./api.mjs";
+import { api, fetchBlobUrl, fmtBytes, fmtTime, getToken, h, isAuthRequired, newId, toast } from "./api.mjs";
 
 export function mountChatView(container) {
   let conversations = [];
@@ -427,8 +427,9 @@ export function mountChatView(container) {
     const url = `/api/chat/conversations/${encodeURIComponent(activeId)}/stream`;
     (async () => {
       try {
-        const tok = getToken();
+        const tok = isAuthRequired() ? getToken() : "";
         const res = await fetch(url, {
+          credentials: "same-origin",
           headers: tok ? { Authorization: `Bearer ${tok}` } : {},
           signal,
         });

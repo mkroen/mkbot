@@ -1,5 +1,7 @@
 const TOKEN_KEY = "mkbot_admin_token";
+const LEGACY_KEYS = ["mkbot_admin_password", "mkbot_watch_password"];
 const blobCache = new Map();
+let authRequired = true;
 
 export function getToken() {
   return sessionStorage.getItem(TOKEN_KEY) || "";
@@ -10,6 +12,33 @@ export function setToken(value) {
   else sessionStorage.removeItem(TOKEN_KEY);
 }
 
+export function isAuthRequired() {
+  return authRequired;
+}
+
+export function clearStoredCredentials() {
+  setToken("");
+  for (const key of LEGACY_KEYS) {
+    try {
+      localStorage.removeItem(key);
+    } catch { /* ignore */ }
+  }
+}
+
+export async function detectAuthMode() {
+  try {
+    const res = await fetch("/healthz", { credentials: "same-origin" });
+    if (res.ok) {
+      const data = await res.json();
+      authRequired = data?.auth_required !== false;
+      if (!authRequired) clearStoredCredentials();
+      return authRequired;
+    }
+  } catch { /* fallback to default auth required */ }
+  authRequired = true;
+  return true;
+}
+
 export function clearBlobCache() {
   for (const url of blobCache.values()) URL.revokeObjectURL(url);
   blobCache.clear();
@@ -17,16 +46,16 @@ export function clearBlobCache() {
 
 export async function api(path, options = {}) {
   const headers = new Headers(options.headers || {});
-  const token = getToken();
+  const token = authRequired ? getToken() : "";
   if (token) headers.set("Authorization", `Bearer ${token}`);
   let body = options.body;
   if (body && !(body instanceof Uint8Array) && !(body instanceof ArrayBuffer) && !(body instanceof Blob) && typeof body !== "string") {
     headers.set("Content-Type", "application/json");
     body = JSON.stringify(body);
   }
-  const res = await fetch(path, { ...options, headers, body });
+  const res = await fetch(path, { credentials: "same-origin", ...options, headers, body });
   if (res.status === 401) {
-    window.dispatchEvent(new CustomEvent("mkbot:unauthorized"));
+    if (authRequired) window.dispatchEvent(new CustomEvent("mkbot:unauthorized"));
     throw new Error("管理令牌无效或已过期");
   }
   if (!res.ok) {

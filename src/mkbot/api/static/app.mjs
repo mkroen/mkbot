@@ -1,4 +1,4 @@
-import { api, clearBlobCache, getToken, setToken, toast } from "./api.mjs";
+import { api, clearBlobCache, clearStoredCredentials, detectAuthMode, getToken, isAuthRequired, setToken, toast } from "./api.mjs";
 import { mountBrowserTakeoverView } from "./browser-takeover.mjs";
 import { mountChatView } from "./chat.mjs";
 import { mountChannelsView, mountLifeView, mountMemoryView, mountPluginsView, mountSettingsView } from "./views.mjs";
@@ -122,8 +122,7 @@ function savedAdminKey() {
 }
 
 function clearAdminKey() {
-  setToken("");
-  localStorage.removeItem(ADMIN_STORAGE_KEY);
+  clearStoredCredentials();
 }
 
 loginForm.addEventListener("submit", async (e) => {
@@ -153,18 +152,41 @@ window.addEventListener("hashchange", () => {
 });
 
 window.addEventListener("mkbot:unauthorized", () => {
+  if (!isAuthRequired()) return;
   const wasLoggedIn = !appShell.classList.contains("hidden");
   clearAdminKey();
   if (wasLoggedIn) showAuth("密码无效或已更改，请重新输入");
 });
 
-const initial = savedAdminKey();
-if (initial) {
-  setToken(initial);
-  enterApp().catch(() => {
+async function boot() {
+  const required = await detectAuthMode();
+  if (!required) {
+    logoutBtn?.classList.add("hidden");
+    try {
+      await enterApp();
+    } catch (err) {
+      toast(err.message || "无法连接服务", true);
+    }
+    return;
+  }
+  const saved = savedAdminKey();
+  setToken("");
+  try {
+    await enterApp();
     clearAdminKey();
-    enterApp().catch(() => showAuth());
-  });
-} else {
-  enterApp().catch(() => showAuth());
+    return;
+  } catch {
+    if (saved) {
+      setToken(saved);
+      try {
+        await enterApp();
+        return;
+      } catch {
+        clearAdminKey();
+      }
+    }
+    showAuth();
+  }
 }
+
+boot();

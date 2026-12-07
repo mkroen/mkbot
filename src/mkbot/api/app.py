@@ -181,8 +181,15 @@ def create_app(
     channel_adapters=None,
     admin_password: str | None = None,
     watch_password: str | None = None,
+    auth_disabled: bool | None = None,
 ) -> FastAPI:
     adapters = tuple(installed_adapters() if channel_adapters is None else channel_adapters)
+    resolved_auth_disabled = (
+        bool(auth_disabled)
+        if auth_disabled is not None
+        else (os.environ.get("MKBOT_DISABLE_AUTH") or "").strip().lower()
+        in ("1", "true", "yes", "on")
+    )
     resolved_admin_password = (
         admin_password
         if admin_password is not None
@@ -222,6 +229,8 @@ def create_app(
     async def authorize(
         credentials: Annotated[HTTPAuthorizationCredentials | None, Depends(bearer)],
     ) -> None:
+        if resolved_auth_disabled:
+            return None
         if credentials is None:
             raise HTTPException(401, "密码或管理令牌无效", headers={"WWW-Authenticate": "Bearer"})
         supplied = credentials.credentials
@@ -237,6 +246,8 @@ def create_app(
     async def authorize_watch(
         credentials: Annotated[HTTPAuthorizationCredentials | None, Depends(bearer)],
     ) -> None:
+        if resolved_auth_disabled:
+            return None
         if credentials is None:
             raise HTTPException(401, "密码或令牌无效", headers={"WWW-Authenticate": "Bearer"})
         supplied = credentials.credentials
@@ -310,7 +321,11 @@ def create_app(
 
     @app.get("/healthz")
     def health():
-        return {"status": "ok", "version": __version__}
+        return {
+            "status": "ok",
+            "version": __version__,
+            "auth_required": not resolved_auth_disabled,
+        }
 
     @app.get("/api/status")
     def status(k: KernelDependency):

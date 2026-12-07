@@ -1,4 +1,4 @@
-import { api, getToken, setToken } from "./api.mjs";
+import { api, clearStoredCredentials, detectAuthMode, getToken, isAuthRequired, setToken } from "./api.mjs";
 import { mountWatchView } from "./watch.mjs";
 
 const WATCH_STORAGE_KEY = "mkbot_watch_password";
@@ -16,8 +16,7 @@ function savedWatchKey() {
 }
 
 function clearWatchKey() {
-  setToken("");
-  localStorage.removeItem(WATCH_STORAGE_KEY);
+  clearStoredCredentials();
 }
 
 function showAuth(message = "") {
@@ -35,12 +34,16 @@ function showAuth(message = "") {
   }
 }
 
-async function enterWatch() {
-  await api("/api/live?limit=5");
+function showWatchShell() {
   authGate.classList.add("hidden");
   watchShell.classList.remove("hidden");
   if (cleanup) cleanup();
   cleanup = mountWatchView(watchRoot, { standalone: true });
+}
+
+async function enterWatch() {
+  await api("/api/live?limit=5");
+  showWatchShell();
 }
 
 loginForm.addEventListener("submit", async (e) => {
@@ -58,18 +61,36 @@ loginForm.addEventListener("submit", async (e) => {
 });
 
 window.addEventListener("mkbot:unauthorized", () => {
+  if (!isAuthRequired()) return;
   const wasLoggedIn = !watchShell.classList.contains("hidden");
   clearWatchKey();
   if (wasLoggedIn) showAuth("密码无效或已更改，请重新输入");
 });
 
-const initial = savedWatchKey();
-if (initial) {
-  setToken(initial);
-  enterWatch().catch(() => {
+async function boot() {
+  const required = await detectAuthMode();
+  if (!required) {
+    showWatchShell();
+    return;
+  }
+  const saved = savedWatchKey();
+  setToken("");
+  try {
+    await enterWatch();
     clearWatchKey();
-    enterWatch().catch(() => showAuth());
-  });
-} else {
-  enterWatch().catch(() => showAuth());
+    return;
+  } catch {
+    if (saved) {
+      setToken(saved);
+      try {
+        await enterWatch();
+        return;
+      } catch {
+        clearWatchKey();
+      }
+    }
+    showAuth();
+  }
 }
+
+boot();

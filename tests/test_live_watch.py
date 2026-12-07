@@ -225,3 +225,30 @@ def test_operator_interactive_browser_takeover_requires_owner_and_admin_auth(
         assert res2.status_code == 200
         assert driver.actions[-1][0] == "type"
         assert driver.actions[-1][1]["text"] == "千夜子"
+
+
+def test_disable_auth_mode_allows_lan_and_basic_auth_proxy(tmp_path, clock, monkeypatch):
+    monkeypatch.delenv("MKBOT_ADMIN_PASSWORD", raising=False)
+    monkeypatch.delenv("MKBOT_WATCH_PASSWORD", raising=False)
+    monkeypatch.setenv("MKBOT_DISABLE_AUTH", "1")
+    admin_token = "test-admin-token-for-auth-disabled"
+
+    with TestClient(create_app(tmp_path / "open", admin_token, clock=clock)) as client:
+        k = client.app.state.kernel
+        k.browser.driver = FakePeekDriver()
+
+        health = client.get("/healthz")
+        assert health.status_code == 200
+        assert health.json()["auth_required"] is False
+
+        assert client.get("/api/status").status_code == 200
+        assert client.get("/api/live").status_code == 200
+        assert client.get("/api/browser/preview").status_code == 200
+        assert client.post("/api/lifecycle/pause").status_code == 200
+        assert client.post("/api/lifecycle/resume").status_code == 200
+
+    monkeypatch.delenv("MKBOT_DISABLE_AUTH", raising=False)
+    with TestClient(create_app(tmp_path / "guarded", admin_token, clock=clock)) as guarded:
+        assert guarded.get("/healthz").json()["auth_required"] is True
+        assert guarded.get("/api/status").status_code == 401
+        assert guarded.get("/api/live").status_code == 401
